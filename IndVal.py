@@ -1,14 +1,3 @@
-"""
-Indicator ARG Analysis (IndVal)
---------------------------------
-- Calculates Indicator Value (IndVal) for each ARG across isolation sources
-- IndVal = Specificity × Fidelity
-- Significance assessed by permutation testing (4999 permutations)
-- FDR correction applied
-- p-values assigned only to the source with maximum IndVal per ARG
-- Exports results to Excel and generates visualisations
-"""
-
 import pandas as pd
 import numpy as np
 import os
