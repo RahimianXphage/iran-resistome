@@ -1,15 +1,3 @@
-"""
-ARG Co‑occurrence Network Analysis
-----------------------------------
-For each isolation source (and for all sources combined), this script:
-1. Builds a binary presence matrix (strain × ARG)
-2. Tests all pairs of ARGs for significant co‑occurrence using Fisher's exact test
-3. Applies FDR correction (Benjamini‑Hochberg)
-4. Constructs a weighted network where edges represent significant co‑occurrence
-5. Computes global and node‑level network metrics
-6. Exports results to an Excel file and generates network plots + community heatmaps
-"""
-
 import pandas as pd
 import numpy as np
 import os
