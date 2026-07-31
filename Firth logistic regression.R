@@ -1,12 +1,3 @@
-# =============================================================================
-# Firth Logistic Regression for ARG Presence ~ Source + Species + Year
-# With:
-# - Reference species set to "Acinetobacter baumannii"
-# - Rare species collapsed into "Other" (occurrence < 5)
-# - Separate FDR correction for Source, Species, and Year coefficients
-# - Output with coefficient type indicator
-# =============================================================================
-
 # 1. Install required packages (if not already installed)
 packages <- c("logistf", "openxlsx", "dplyr", "tidyr", "stringr", "readxl")
 new_packages <- packages[!(packages %in% installed.packages()[,"Package"])]
