@@ -1,20 +1,3 @@
-"""
-Final ARG Analysis Pipeline (no null model)
--------------------------------------------
-- Co-occurrence networks (per source + overall)
-  - association = log2(OR_haldane)
-  - distance = 1 / OR_haldane (for shortest paths)
-  - weighted diameter using Dijkstra
-  - shared_genomes >= 2 required
-  - network centralisation computed
-  - component sizes exported
-- PCoA with Jaccard distance (fallback if skbio missing)
-- PERMANOVA and PERMDISP (if skbio available)
-- Confidence ellipses (95% using chi2)
-- Axis correlations (ARG contributions)
-- Degree distribution, edge-weight distribution, top hubs
-"""
-
 import pandas as pd
 import numpy as np
 import os
