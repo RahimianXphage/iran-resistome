@@ -1,14 +1,3 @@
-"""
-ARG Richness and Rarefaction Analysis
---------------------------------------
-- ARG richness (unique ARGs per genome) as primary alpha diversity metric
-- True rarefaction with independent sampling at each sample size (1000 iterations)
-- Kruskal-Wallis + Dunn's post-hoc with Cliff's delta effect sizes
-- Rarefied richness at standardised sampling depth (20 genomes)
-- Observed source-level richness (descriptive, supplementary only)
-- Exports to Excel and generates publication-ready figures
-"""
-
 import pandas as pd
 import numpy as np
 import os
