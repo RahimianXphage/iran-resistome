@@ -1,579 +1,2192 @@
-import pandas as pd
-import numpy as np
+# =============================================================================
+# ARG CO-OCCURRENCE NETWORK ANALYSIS
+# =============================================================================
+#
+# Purpose
+# -------
+# Analyze ARG co-occurrence without pooling isolate genomes and
+# metagenome-assembled genomes (MAGs).
+#
+# PRIMARY ANALYSIS
+# ----------------
+# 478 isolate genomes only.
+#
+# SENSITIVITY ANALYSIS
+# --------------------
+# 107 MAGs analyzed separately.
+#
+# No isolate + MAG pooled network is used as a primary result.
+#
+# Statistical framework
+# ---------------------
+# - Binary ARG presence/absence
+# - ARG prevalence threshold applied separately within each genome type
+# - Pairwise Fisher's exact tests
+# - Odds ratio
+# - Phi coefficient
+# - Jaccard similarity
+# - Co-occurrence enrichment
+# - Benjamini-Hochberg FDR correction
+# - Network edge:
+#       FDR < 0.05
+#       OR > 1
+#       co-occurrence >= minimum threshold
+#
+# Outputs
+# -------
+# ARG_cooccurrence_network/
+#
+#   Primary isolate network:
+#       01_isolate_ARG_binary_matrix.xlsx
+#       02_isolate_pairwise_statistics.xlsx
+#       03_isolate_significant_edges.xlsx
+#       04_isolate_node_statistics.xlsx
+#       05_isolate_ARG_cooccurrence_network.graphml
+#       06_isolate_ARG_cooccurrence_network.png
+#       07_isolate_ARG_cooccurrence_network.svg
+#       08_isolate_ARG_cooccurrence_network.pdf
+#
+#   MAG sensitivity network:
+#       09_MAG_ARG_binary_matrix.xlsx
+#       10_MAG_pairwise_statistics.xlsx
+#       11_MAG_significant_edges.xlsx
+#       12_MAG_node_statistics.xlsx
+#       13_MAG_ARG_cooccurrence_network.graphml
+#       14_MAG_ARG_cooccurrence_network.png
+#       15_MAG_ARG_cooccurrence_network.svg
+#       16_MAG_ARG_cooccurrence_network.pdf
+#
+#   Cross-analysis:
+#       17_network_edge_comparison.xlsx
+#       18_network_summary.xlsx
+#       19_README_summary.txt
+#
+# =============================================================================
+
+
+# =============================================================================
+# 1. IMPORTS
+# =============================================================================
+
 import os
-import glob
 import re
-import networkx as nx
-import matplotlib.pyplot as plt
-from scipy.stats import fisher_exact, norm
-from statsmodels.stats.multitest import multipletests
-from itertools import combinations
+import math
 import warnings
-# Suppress only specific warnings
-warnings.filterwarnings('ignore', category=DeprecationWarning)
-warnings.filterwarnings('ignore', category=UserWarning)
+from itertools import combinations
+
+import numpy as np
+import pandas as pd
+
+from scipy.stats import fisher_exact
+
+import networkx as nx
+
+import matplotlib.pyplot as plt
+
+
+warnings.filterwarnings("ignore")
+
 
 # =============================================================================
-# 0. Configuration
+# 2. USER SETTINGS
 # =============================================================================
-MIN_OCC_GLOBAL = 5      # minimum overall occurrence for an ARG to be considered
-MIN_OCC_SUB = 3         # minimum occurrence within a sub‑set (source) to be considered
-FDR_ALPHA = 0.05        # false discovery rate threshold
-MIN_STRAINS_SOURCE = 10 # minimum number of strains to build a source‑specific network
 
-# =============================================================================
-# 1. Folder and file matching
-# =============================================================================
-folder = r"D:\Projects\Iran native\Iran AMR\stats\network"
-all_excel = glob.glob(os.path.join(folder, "*.xlsx"))
-
-print("All Excel files found:")
-for f in all_excel:
-    print("  " + os.path.basename(f))
-
-def extract_category(filename):
-    base = os.path.splitext(filename)[0].strip()
-    general_patterns = [r'^Inf_', r'^Inf ', r'^Inf-', r'^General_', r'^General ']
-    is_general = False
-    cat = base
-    for pat in general_patterns:
-        if re.match(pat, base, re.IGNORECASE):
-            cat = re.sub(pat, '', base, flags=re.IGNORECASE)
-            is_general = True
-            break
-    if not is_general:
-        arg_suffixes = ['_ARG', ' ARG', '_arg', ' arg']
-        for suf in arg_suffixes:
-            if base.endswith(suf):
-                cat = base[:-len(suf)]
-                break
-    cat = cat.strip().strip('_').strip()
-    return cat, is_general
-
-arg_files = []
-general_files = []
-for f in all_excel:
-    cat, is_gen = extract_category(os.path.basename(f))
-    if is_gen:
-        general_files.append((cat, f))
-    else:
-        if "network_metrics" in os.path.basename(f) or "~$" in os.path.basename(f):
-            continue
-        arg_files.append((cat, f))
-
-arg_dict = dict(arg_files)
-gen_dict = dict(general_files)
-categories = sorted(set(arg_dict.keys()) & set(gen_dict.keys()))
-print(f"\nMatched categories: {categories}")
-if not categories:
-    raise ValueError("No matching categories found. Check file names.")
-
-# =============================================================================
-# 2. Clean strain names
-# =============================================================================
-def clean_strain_name(name):
-    if not isinstance(name, str):
-        return name
-    name = name.strip()
-    name = re.sub(r'\s+strain\s*', ' ', name, flags=re.IGNORECASE)
-    name = re.sub(r'\s+sp\.?\s*', ' ', name, flags=re.IGNORECASE)
-    name = re.sub(r'\s+', ' ', name)
-    name = name.strip(' .')
-    return name.lower()
-
-# =============================================================================
-# 3. Read general (Inf) files: build strain → category mapping
-# =============================================================================
-strain_to_cat = {}
-cat_strain_count = {}
-for cat in categories:
-    gen_path = gen_dict[cat]
-    gen_df = pd.read_excel(gen_path)
-    # Identify the column containing strain names
-    strain_col = None
-    for col in ['Bacteria', 'Strain', 'Name', 'Organism']:
-        if col in gen_df.columns:
-            strain_col = col
-            break
-    if strain_col is None:
-        strain_col = gen_df.columns[0]
-    for s in gen_df[strain_col].dropna():
-        clean_s = clean_strain_name(s)
-        strain_to_cat[clean_s] = cat
-    cat_strain_count[cat] = len(gen_df)
-
-total_strains = sum(cat_strain_count.values())
-print(f"\nTotal strains across all categories: {total_strains}")
-all_strains = set(strain_to_cat.keys())
-print(f"Total unique strains: {len(all_strains)}")
-
-# =============================================================================
-# 4. Read ARG files: build strain → set of ARGs (presence matrix)
-# =============================================================================
-arg_occurrences = {}  # strain -> set of ARGs (only for strains in all_strains)
-for cat in categories:
-    arg_path = arg_dict[cat]
-    arg_df = pd.read_excel(arg_path)
-    # Ensure 'Bacteria' column
-    if 'Bacteria' not in arg_df.columns:
-        for col in ['Bacteria', 'Strain', 'Name', 'Organism']:
-            if col in arg_df.columns:
-                arg_df.rename(columns={col: 'Bacteria'}, inplace=True)
-                break
-        else:
-            arg_df.rename(columns={arg_df.columns[0]: 'Bacteria'}, inplace=True)
-    # Ensure 'ARG' column
-    if 'ARG' not in arg_df.columns:
-        possible_arg_cols = ['ARG', 'Gene', 'Resistance gene', 'Name']
-        found = None
-        for col in possible_arg_cols:
-            if col in arg_df.columns:
-                found = col
-                break
-        if found is None:
-            raise ValueError(f"No ARG column found in {arg_path}")
-        arg_df.rename(columns={found: 'ARG'}, inplace=True)
-
-    for row in arg_df.itertuples(index=False):
-        strain = clean_strain_name(getattr(row, 'Bacteria'))
-        if strain not in all_strains:
-            continue
-        arg = str(getattr(row, 'ARG')).strip()
-        if strain not in arg_occurrences:
-            arg_occurrences[strain] = set()
-        arg_occurrences[strain].add(arg)
-
-# Build reverse mapping: ARG -> set of strains
-arg_to_strains = {}
-for strain, args in arg_occurrences.items():
-    for arg in args:
-        arg_to_strains.setdefault(arg, set()).add(strain)
-
-print(f"Number of strains with at least one ARG: {len(arg_occurrences)}")
-print(f"Number of unique ARGs: {len(arg_to_strains)}")
-
-# Filter ARGs with overall count >= MIN_OCC_GLOBAL
-args_global = [arg for arg, strains in arg_to_strains.items() if len(strains) >= MIN_OCC_GLOBAL]
-print(f"ARGs with >= {MIN_OCC_GLOBAL} occurrences: {len(args_global)}")
-arg_to_strains_global = {arg: arg_to_strains[arg] for arg in args_global}
-
-# =============================================================================
-# 5. Helper functions for Haldane‑corrected odds ratio and CI
-# =============================================================================
-def odds_ratio_haldane(a, b, c, d):
-    a_ = a + 0.5
-    b_ = b + 0.5
-    c_ = c + 0.5
-    d_ = d + 0.5
-    return (a_ * d_) / (b_ * c_)
-
-def odds_ratio_ci(a, b, c, d, alpha=0.05):
-    a_ = a + 0.5
-    b_ = b + 0.5
-    c_ = c + 0.5
-    d_ = d + 0.5
-    or_ = (a_ * d_) / (b_ * c_)
-    se = np.sqrt(1/a_ + 1/b_ + 1/c_ + 1/d_)
-    z = norm.ppf(1 - alpha/2)
-    log_or = np.log(or_)
-    lower = np.exp(log_or - z * se)
-    upper = np.exp(log_or + z * se)
-    return lower, upper
-
-# =============================================================================
-# 6. Core function: build co‑occurrence network for a given set of strains
-# =============================================================================
-def build_cooccurrence_network(arg_to_strains_full, strain_set,
-                               min_occ=5, fdr_alpha=0.05,
-                               network_name="Network"):
-    """
-    Build a weighted co‑occurrence network for strains in strain_set.
-    Returns: networkx.Graph, dict of presence sets, list of significant edge dicts.
-    """
-    # Subset ARGs to those present in at least min_occ strains of this set
-    arg_sub = {}
-    for arg, strains in arg_to_strains_full.items():
-        intersect = strains.intersection(strain_set)
-        if len(intersect) >= min_occ:
-            arg_sub[arg] = intersect
-
-    args = sorted(arg_sub.keys())
-    if len(args) < 2:
-        print(f"  {network_name}: Too few ARGs ({len(args)}). Skipping.")
-        return nx.Graph(), {}, []
-
-    n_strains = len(strain_set)
-    print(f"  {network_name}: {len(args)} ARGs, {n_strains} strains")
-
-    presence = {arg: arg_sub[arg] for arg in args}
-    edges_data = []
-    p_vals = []
-
-    # Test all pairs using combinations
-    for a1, a2 in combinations(args, 2):
-        set1, set2 = presence[a1], presence[a2]
-        a = len(set1 & set2)          # both
-        b = len(set1 - set2)          # only a1
-        c = len(set2 - set1)          # only a2
-        d = n_strains - a - b - c     # neither
-        if a == 0:
-            continue  # no co‑occurrence, cannot be significant
-        table = [[a, b], [c, d]]
-        try:
-            or_val, p = fisher_exact(table, alternative='greater')
-        except ValueError:
-            continue
-        
-        or_haldane = odds_ratio_haldane(a, b, c, d)
-        
-        # IMPORTANT: Filter out OR <= 1 (negative or zero association)
-        # This ensures all edges represent positive co‑occurrence
-        if or_haldane <= 1:
-            continue
-        
-        ci_low, ci_high = odds_ratio_ci(a, b, c, d)
-        log_or = np.log2(or_haldane)
-        # Ensure weight is positive (should be, since OR > 1)
-        weight = log_or if log_or > 0 else 0
-        
-        edges_data.append({
-            'ARG1': a1,
-            'ARG2': a2,
-            'shared_genomes': a,
-            'OR_raw': or_val,
-            'OR_haldane': or_haldane,
-            'log2_OR': weight,
-            'CI_lower': ci_low,
-            'CI_upper': ci_high,
-            'p_value': p
-        })
-        p_vals.append(p)
-
-    if not p_vals:
-        print(f"  {network_name}: No co‑occurring pairs found (or all OR <= 1).")
-        return nx.Graph(), {}, []
-
-    # FDR correction
-    reject, p_adj, _, _ = multipletests(p_vals, alpha=fdr_alpha, method='fdr_bh')
-
-    # Build graph
-    G = nx.Graph()
-    for arg in args:
-        G.add_node(arg, prevalence=len(presence[arg]) / n_strains)
-
-    sig_edges = []
-    for i, (edge_dict, p_adj_val, rejected) in enumerate(zip(edges_data, p_adj, reject)):
-        if rejected:
-            a1, a2 = edge_dict['ARG1'], edge_dict['ARG2']
-            weight = edge_dict['log2_OR']
-            # Edge attributes:
-            # - weight: log2(OR) for strength (used for spring layout and clustering)
-            # - distance: 1/weight for shortest‑path metrics
-            #   (NetworkX interprets smaller distances as closer)
-            distance = 1 / weight if weight > 0 else float('inf')
-            G.add_edge(a1, a2,
-                       weight=weight,
-                       distance=distance,
-                       shared_genomes=edge_dict['shared_genomes'],
-                       OR_haldane=edge_dict['OR_haldane'],
-                       CI_lower=edge_dict['CI_lower'],
-                       CI_upper=edge_dict['CI_upper'],
-                       p_adj=p_adj_val)
-            sig_edges.append(edge_dict)
-            edge_dict['p_adj'] = p_adj_val
-
-    print(f"  {network_name}: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
-    return G, presence, sig_edges
-
-# =============================================================================
-# 7. Function to compute network metrics (handles graphs with zero edges)
-# =============================================================================
-def compute_network_metrics(G):
-    if G.number_of_nodes() == 0:
-        return {}, {}
-
-    # Create a copy without isolated nodes for connected metrics
-    G_connected = G.copy()
-    isolates = list(nx.isolates(G_connected))
-    G_connected.remove_nodes_from(isolates)
-
-    deg = dict(G.degree())
-    if G.edges():
-        wdeg = {n: sum(G[n][nb]['weight'] for nb in G[n]) for n in G.nodes()}
-    else:
-        wdeg = {n: 0 for n in G.nodes()}
-
-    # Betweenness centrality: use distance (1/weight) so stronger edges = shorter paths
-    bet = nx.betweenness_centrality(G, weight='distance') if G.edges() else {n: 0 for n in G.nodes()}
-    clust = nx.clustering(G, weight='weight') if G.edges() else {n: 0 for n in G.nodes()}
-
-    # Modularity and communities
-    if G.number_of_edges() == 0:
-        mod = 0
-        comm = {n: 0 for n in G.nodes()}
-        num_communities = 1
-    else:
-        try:
-            import community.community_louvain as community_louvain
-            partition = community_louvain.best_partition(G, weight='weight')
-            mod = community_louvain.modularity(partition, G, weight='weight')
-            comm = partition
-            num_communities = len(set(comm.values()))
-        except ImportError:
-            try:
-                from networkx.algorithms.community import greedy_modularity_communities
-                communities = list(greedy_modularity_communities(G, weight='weight'))
-                mod = nx.algorithms.community.modularity(G, communities, weight='weight')
-                comm = {}
-                for i, comm_set in enumerate(communities):
-                    for node in comm_set:
-                        comm[node] = i
-                num_communities = len(communities)
-            except Exception:
-                mod = 0
-                comm = {n: 0 for n in G.nodes()}
-                num_communities = 1
-
-    # Largest connected component (using distance for shortest paths)
-    largest_cc = max(nx.connected_components(G), key=len) if G.nodes() else set()
-    Gcc = G.subgraph(largest_cc).copy() if largest_cc else nx.Graph()
-    
-    # Average shortest path: use distance (1/weight)
-    avg_shortest_path = nx.average_shortest_path_length(Gcc, weight='distance') if (len(largest_cc) > 1 and Gcc.number_of_edges() > 0) else np.nan
-    # Diameter: use distance (1/weight)
-    diameter = nx.diameter(Gcc, weight='distance') if (len(largest_cc) > 1 and Gcc.number_of_edges() > 0) else np.nan
-
-    # Density of full graph (including isolates)
-    density_full = nx.density(G)
-    # Density of connected graph (excluding isolates)
-    density_connected = nx.density(G_connected) if G_connected.number_of_nodes() > 0 else 0
-
-    global_metrics = {
-        'num_nodes': G.number_of_nodes(),
-        'num_edges': G.number_of_edges(),
-        'density_full': density_full,
-        'density_connected': density_connected,
-        'avg_degree': np.mean(list(deg.values())) if deg else 0,
-        'avg_weighted_degree': np.mean(list(wdeg.values())) if wdeg else 0,
-        'modularity': mod,
-        'num_communities': num_communities,
-        'connected_components': nx.number_connected_components(G),
-        'largest_component_size': len(largest_cc),
-        'avg_clustering': nx.average_clustering(G, weight='weight') if G.edges() else 0,
-        'avg_shortest_path': avg_shortest_path,
-        'diameter': diameter
-    }
-
-    node_metrics = {
-        'degree': deg,
-        'weighted_degree': wdeg,
-        'betweenness': bet,
-        'clustering': clust,
-        'community': comm,
-        'prevalence': {n: G.nodes[n].get('prevalence', 0) for n in G.nodes()}
-    }
-
-    return global_metrics, node_metrics
-
-# =============================================================================
-# 8. Visualisation functions
-# =============================================================================
-def plot_network(G, title, output_file, node_size_scale=50, edge_width_scale=2):
-    # Remove isolated nodes for cleaner plot
-    G_plot = G.copy()
-    isolates = [n for n in G_plot.nodes() if G_plot.degree(n) == 0]
-    G_plot.remove_nodes_from(isolates)
-    if G_plot.number_of_nodes() == 0:
-        print(f"  {title}: No edges to plot.")
-        return
-    fig, ax = plt.subplots(figsize=(14, 10))
-    prevalences = [G_plot.nodes[n].get('prevalence', 0.01) for n in G_plot.nodes()]
-    max_pre = max(prevalences) if prevalences else 0.01
-    node_sizes = [100 + node_size_scale * (p / max_pre) for p in prevalences]
-    weights = [G_plot[u][v]['weight'] for u, v in G_plot.edges()]
-    max_w = max(weights) if weights else 1
-    edge_widths = [0.5 + edge_width_scale * (w / max_w) for w in weights]
-    # Use weight for spring layout (strength, not distance)
-    pos = nx.spring_layout(G_plot, weight='weight', k=0.5, iterations=200, seed=42)
-    nx.draw_networkx_nodes(G_plot, pos, node_size=node_sizes,
-                           node_color='lightblue', edgecolors='darkblue', linewidths=1)
-    nx.draw_networkx_edges(G_plot, pos, width=edge_widths, alpha=0.6, edge_color='gray')
-    nx.draw_networkx_labels(G_plot, pos, font_size=7, font_weight='bold')
-    plt.title(title, fontsize=14, weight='bold')
-    plt.axis('off')
-    plt.tight_layout()
-    plt.savefig(output_file, format='png', dpi=300, bbox_inches='tight')
-    plt.close()
-    print(f"  Network plot saved: {output_file}")
-
-def community_heatmap(G, output_file, title="Adjacency matrix ordered by community"):
-    if G.number_of_nodes() == 0 or G.number_of_edges() == 0:
-        print("  Graph empty or no edges, skipping heatmap.")
-        return
-    try:
-        import community.community_louvain as community_louvain
-        partition = community_louvain.best_partition(G, weight='weight')
-    except ImportError:
-        from networkx.algorithms.community import greedy_modularity_communities
-        communities = list(greedy_modularity_communities(G, weight='weight'))
-        partition = {}
-        for i, comm_set in enumerate(communities):
-            for node in comm_set:
-                partition[node] = i
-    nodes = sorted(G.nodes(), key=lambda n: partition.get(n, 0))
-    adj = nx.to_numpy_array(G, nodelist=nodes, weight='weight')
-    fig, ax = plt.subplots(figsize=(10, 8))
-    im = ax.imshow(adj, cmap='Blues', interpolation='none')
-    if nodes:
-        current_comm = partition.get(nodes[0], 0)
-        boundaries = []
-        for i, node in enumerate(nodes):
-            comm = partition.get(node, 0)
-            if comm != current_comm:
-                boundaries.append(i)
-                current_comm = comm
-        for b in boundaries:
-            ax.axhline(y=b-0.5, color='red', linewidth=2)
-            ax.axvline(x=b-0.5, color='red', linewidth=2)
-    plt.colorbar(im, label='Edge weight (log2 OR)')
-    ax.set_title(title, fontsize=14)
-    plt.tight_layout()
-    plt.savefig(output_file, format='png', dpi=300, bbox_inches='tight')
-    plt.close()
-    print(f"  Community heatmap saved: {output_file}")
-
-# =============================================================================
-# 9. Build networks: one per source, plus overall (all sources combined)
-# =============================================================================
-print("\n" + "="*60)
-print("BUILDING NETWORKS FOR EACH SOURCE CATEGORY")
-print("="*60)
-
-source_networks = {}
-for cat in categories:
-    cat_strains = {s for s, c in strain_to_cat.items() if c == cat}
-    if len(cat_strains) < MIN_STRAINS_SOURCE:
-        print(f"\n{cat}: Too few strains ({len(cat_strains)}). Skipping network.")
-        continue
-    print(f"\n--- {cat} ---")
-    G, presence, sig_edges = build_cooccurrence_network(
-        arg_to_strains_global, cat_strains,
-        min_occ=MIN_OCC_SUB, fdr_alpha=FDR_ALPHA, network_name=cat
-    )
-    source_networks[cat] = {
-        'graph': G,
-        'presence': presence,
-        'edges': sig_edges,
-        'strains': cat_strains
-    }
-
-print("\n" + "="*60)
-print("BUILDING OVERALL NETWORK (ALL SOURCES COMBINED)")
-print("="*60)
-G_overall, presence_overall, edges_overall = build_cooccurrence_network(
-    arg_to_strains_global, all_strains,
-    min_occ=MIN_OCC_GLOBAL, fdr_alpha=FDR_ALPHA, network_name="Overall"
+INPUT_FILE = (
+    r"D:\Projects\Iran native\Iran AMR\perfect merged excells"
+    r"\Result1\ARG_burden_analysis_results.xlsx"
 )
 
-# =============================================================================
-# 10. Compute metrics for all networks
-# =============================================================================
-print("\n" + "="*60)
-print("COMPUTING NETWORK METRICS")
-print("="*60)
+SHEET_NAME = "Genome_level"
 
-all_global_metrics = {}
-all_node_metrics = {}
+OUTPUT_DIR = os.path.join(
+    os.path.dirname(INPUT_FILE),
+    "ARG_cooccurrence_network"
+)
 
-# Source networks
-for cat, net_dict in source_networks.items():
-    G = net_dict['graph']
-    if G.number_of_nodes() > 0:
-        global_m, node_m = compute_network_metrics(G)
-        all_global_metrics[cat] = global_m
-        all_node_metrics[cat] = node_m
+# -------------------------------------------------------------------------
+# ARG prevalence threshold
+# -------------------------------------------------------------------------
+#
+# Applied separately to:
+#   1. isolate genomes
+#   2. MAGs
+#
+# This prevents an ARG from being retained merely because it is common
+# in the other genome type.
+#
+MIN_ARG_PREVALENCE = 5
 
-# Overall network
-if G_overall.number_of_nodes() > 0:
-    global_m, node_m = compute_network_metrics(G_overall)
-    all_global_metrics['Overall'] = global_m
-    all_node_metrics['Overall'] = node_m
 
-# =============================================================================
-# 11. Export all results to an Excel file
-# =============================================================================
-excel_file = os.path.join(folder, 'network_metrics.xlsx')
-print(f"\nExporting metrics to: {excel_file}")
+# -------------------------------------------------------------------------
+# Statistical threshold
+# -------------------------------------------------------------------------
 
-with pd.ExcelWriter(excel_file, engine='openpyxl') as writer:
-    # Global metrics
-    df_global = pd.DataFrame(all_global_metrics).T.reset_index()
-    df_global.rename(columns={'index': 'Network'}, inplace=True)
-    df_global.to_excel(writer, sheet_name='Global_Metrics', index=False)
+ALPHA = 0.05
 
-    # Node metrics per network
-    for name, node_m in all_node_metrics.items():
-        if not node_m:
-            continue
-        df_nodes = pd.DataFrame({
-            'Node': list(node_m['degree'].keys()),
-            'Degree': list(node_m['degree'].values()),
-            'Weighted_Degree': list(node_m['weighted_degree'].values()),
-            'Betweenness': list(node_m['betweenness'].values()),
-            'Clustering': list(node_m['clustering'].values()),
-            'Community': [node_m['community'].get(n, -1) for n in node_m['degree'].keys()],
-            'Prevalence': [node_m['prevalence'].get(n, 0) for n in node_m['degree'].keys()]
-        })
-        df_nodes = df_nodes.sort_values('Degree', ascending=False)
-        sheet_name = name[:31]
-        df_nodes.to_excel(writer, sheet_name=f'NodeMetrics_{sheet_name}', index=False)
 
-    # Edge lists for all networks that have edges
-    all_edge_dicts = {}
-    for cat, net_dict in source_networks.items():
-        if net_dict['edges']:
-            all_edge_dicts[f'{cat}_edges'] = net_dict['edges']
-    if edges_overall:
-        all_edge_dicts['Overall_edges'] = edges_overall
+# -------------------------------------------------------------------------
+# Minimum observed co-occurrence required for a network edge
+# -------------------------------------------------------------------------
+#
+# This prevents statistically significant edges supported by only one
+# or two genomes from entering the network.
+#
+MIN_CO_OCCURRENCE = 3
 
-    for name, edges in all_edge_dicts.items():
-        if edges:
-            df_edges = pd.DataFrame(edges)
-            for col in ['OR_raw', 'OR_haldane', 'log2_OR', 'CI_lower', 'CI_upper', 'p_value', 'p_adj']:
-                if col in df_edges.columns:
-                    df_edges[col] = df_edges[col].round(4)
-            sheet_name = name[:31]
-            df_edges.to_excel(writer, sheet_name=sheet_name, index=False)
 
-print(f"  Done.")
+# -------------------------------------------------------------------------
+# Random seed
+# -------------------------------------------------------------------------
+
+RANDOM_SEED = 42
+
+
+# -------------------------------------------------------------------------
+# Figure resolution
+# -------------------------------------------------------------------------
+
+DPI = 600
+
+
+# -------------------------------------------------------------------------
+# Expected dataset structure
+# -------------------------------------------------------------------------
+
+EXPECTED_TOTAL_GENOMES = 585
+EXPECTED_ISOLATES = 478
+EXPECTED_MAGS = 107
+
 
 # =============================================================================
-# 12. Generate visualisations
+# 3. CREATE OUTPUT DIRECTORY
 # =============================================================================
-print("\n" + "="*60)
-print("GENERATING VISUALISATIONS")
-print("="*60)
 
-# Source networks
-for cat, net_dict in source_networks.items():
-    G = net_dict['graph']
-    if G.number_of_nodes() > 0:
-        plot_network(G, f'ARG Co-occurrence Network: {cat}',
-                     os.path.join(folder, f'network_{cat}.png'))
-        community_heatmap(G, os.path.join(folder, f'heatmap_{cat}.png'),
-                          title=f'Weighted adjacency matrix: {cat}')
+os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-# Overall network
-if G_overall.number_of_nodes() > 0:
-    plot_network(G_overall, 'ARG Co-occurrence Network: Overall (all sources)',
-                 os.path.join(folder, 'network_Overall.png'))
-    community_heatmap(G_overall, os.path.join(folder, 'heatmap_Overall.png'),
-                      title='Weighted adjacency matrix: Overall (all sources)')
+print("=" * 80)
+print("ARG CO-OCCURRENCE NETWORK ANALYSIS")
+print("ISOLATES AND MAGs ANALYZED SEPARATELY")
+print("=" * 80)
+print()
 
-print("\n" + "="*60)
+print("Input file:")
+print(INPUT_FILE)
+print()
+
+print("Output directory:")
+print(OUTPUT_DIR)
+print()
+
+
+# =============================================================================
+# 4. HELPER FUNCTIONS
+# =============================================================================
+
+def normalize_arg_name(x):
+    """
+    Normalize ARG names without changing their biological identity.
+
+    Only surrounding whitespace is removed.
+
+    Examples:
+        ' blaTEM ' -> 'blaTEM'
+        'AcrF'     -> 'AcrF'
+        'acrF'     -> 'acrF'
+
+    Case is preserved intentionally.
+    """
+
+    if pd.isna(x):
+        return None
+
+    x = str(x).strip()
+
+    if x == "":
+        return None
+
+    return x
+
+
+# -----------------------------------------------------------------------------
+
+
+def parse_arg_list(value):
+    """
+    Parse ARG_list into a set of ARG names.
+
+    Supported delimiters:
+        ;
+        ,
+        |
+        newline
+        tab
+
+    Python-list-like strings are also accepted.
+
+    Biological ARG labels are not harmonized automatically.
+    Case is preserved.
+    """
+
+    if pd.isna(value):
+        return set()
+
+    text = str(value).strip()
+
+    if not text:
+        return set()
+
+    text = text.replace("[", "")
+    text = text.replace("]", "")
+    text = text.replace("'", "")
+    text = text.replace('"', "")
+
+    parts = re.split(r"[;,|\n\t]+", text)
+
+    args = set()
+
+    for part in parts:
+
+        part = normalize_arg_name(part)
+
+        if part is not None:
+            args.add(part)
+
+    return args
+
+
+# -----------------------------------------------------------------------------
+
+
+def bh_fdr(pvalues):
+    """
+    Benjamini-Hochberg FDR correction.
+    """
+
+    pvalues = np.asarray(pvalues, dtype=float)
+
+    n = len(pvalues)
+
+    if n == 0:
+        return np.array([])
+
+    order = np.argsort(pvalues)
+
+    ranked = pvalues[order]
+
+    adjusted = np.empty(n, dtype=float)
+
+    cumulative = 1.0
+
+    for i in range(n - 1, -1, -1):
+
+        rank = i + 1
+
+        value = ranked[i] * n / rank
+
+        cumulative = min(cumulative, value)
+
+        adjusted[i] = cumulative
+
+    result = np.empty(n, dtype=float)
+
+    result[order] = adjusted
+
+    return np.clip(result, 0, 1)
+
+
+# -----------------------------------------------------------------------------
+
+
+def calculate_phi(a, b, c, d):
+    """
+    Phi coefficient for a 2x2 table.
+
+                  B=1     B=0
+
+        A=1        a       b
+        A=0        c       d
+    """
+
+    denominator = math.sqrt(
+        (a + b) *
+        (c + d) *
+        (a + c) *
+        (b + d)
+    )
+
+    if denominator == 0:
+        return np.nan
+
+    return ((a * d) - (b * c)) / denominator
+
+
+# -----------------------------------------------------------------------------
+
+
+def calculate_jaccard(a, b, c):
+    """
+    Jaccard similarity.
+
+    a = both present
+    b = A present / B absent
+    c = A absent / B present
+    """
+
+    denominator = a + b + c
+
+    if denominator == 0:
+        return np.nan
+
+    return a / denominator
+
+
+# -----------------------------------------------------------------------------
+
+
+def calculate_corrected_or(a, b, c, d):
+    """
+    Haldane-Anscombe corrected odds ratio.
+
+    The correction is used only for stable OR reporting.
+
+    Fisher's exact test is performed on the original
+    uncorrected 2x2 table.
+    """
+
+    aa = a + 0.5
+    bb = b + 0.5
+    cc = c + 0.5
+    dd = d + 0.5
+
+    return (aa * dd) / (bb * cc)
+
+
+# -----------------------------------------------------------------------------
+
+
+def safe_float(x):
+
+    try:
+
+        value = float(x)
+
+        if np.isfinite(value):
+            return value
+
+        return np.nan
+
+    except Exception:
+
+        return np.nan
+
+
+# =============================================================================
+# 5. LOAD DATA
+# =============================================================================
+
+print("Loading workbook...")
+
+df = pd.read_excel(
+    INPUT_FILE,
+    sheet_name=SHEET_NAME
+)
+
+print("Rows loaded:", len(df))
+print()
+
+
+# =============================================================================
+# 6. STRUCTURAL CHECKS
+# =============================================================================
+
+required_columns = [
+    "Bacteria",
+    "Accession number",
+    "Genome type",
+    "Size (Mb)",
+    "Source",
+    "ARG_list"
+]
+
+missing_columns = [
+    col
+    for col in required_columns
+    if col not in df.columns
+]
+
+if missing_columns:
+
+    raise ValueError(
+        "The following required columns are missing:\n"
+        + "\n".join(missing_columns)
+    )
+
+
+if len(df) != EXPECTED_TOTAL_GENOMES:
+
+    print(
+        "WARNING: Expected 585 genomes, but found:",
+        len(df)
+    )
+
+else:
+
+    print(
+        "Confirmed:",
+        EXPECTED_TOTAL_GENOMES,
+        "curated genomes detected."
+    )
+
+
+print()
+
+
+# =============================================================================
+# 7. CLEAN GENOME TYPE
+# =============================================================================
+
+df["Genome_type_clean"] = (
+    df["Genome type"]
+    .fillna("")
+    .astype(str)
+    .str.strip()
+)
+
+
+print("Genome-type distribution:")
+
+print(
+    df["Genome_type_clean"]
+    .value_counts(dropna=False)
+)
+
+print()
+
+
+# =============================================================================
+# 8. EXPLICITLY IDENTIFY ISOLATES AND MAGs
+# =============================================================================
+
+isolate_mask = (
+    df["Genome_type_clean"]
+    .str.casefold()
+    .eq("isolate genome")
+)
+
+mag_mask = (
+    df["Genome_type_clean"]
+    .str.casefold()
+    .eq("metagenome-assembled genome")
+)
+
+
+n_isolates = int(isolate_mask.sum())
+
+n_mags = int(mag_mask.sum())
+
+
+print("=" * 80)
+print("GENOME-TYPE PARTITION")
+print("=" * 80)
+
+print("Total genomes:", len(df))
+print("Isolate genomes:", n_isolates)
+print("MAGs:", n_mags)
+
+print()
+
+
+if n_isolates != EXPECTED_ISOLATES:
+
+    print(
+        "WARNING: Expected",
+        EXPECTED_ISOLATES,
+        "isolates but detected",
+        n_isolates
+    )
+
+
+if n_mags != EXPECTED_MAGS:
+
+    print(
+        "WARNING: Expected",
+        EXPECTED_MAGS,
+        "MAGs but detected",
+        n_mags
+    )
+
+
+if n_isolates + n_mags != len(df):
+
+    print()
+    print(
+        "WARNING: Some genomes have an unrecognized Genome type."
+    )
+
+    print(
+        df.loc[
+            ~(isolate_mask | mag_mask),
+            ["Bacteria", "Accession number", "Genome type"]
+        ].to_string(index=False)
+    )
+
+
+print()
+
+
+# =============================================================================
+# 9. PARSE ARG LIST
+# =============================================================================
+
+print("Parsing ARG_list...")
+
+df["_ARG_SET"] = (
+    df["ARG_list"]
+    .apply(parse_arg_list)
+)
+
+print("ARG parsing completed.")
+
+print()
+
+
+# =============================================================================
+# 10. ALL ARG PREVALENCE
+# =============================================================================
+
+all_args = sorted(
+    set().union(
+        *df["_ARG_SET"].tolist()
+    )
+)
+
+
+print(
+    "Total unique ARG labels before prevalence filtering:",
+    len(all_args)
+)
+
+print()
+
+
+# =============================================================================
+# 11. CORE ANALYSIS FUNCTION
+# =============================================================================
+
+def run_network_analysis(
+    input_df,
+    analysis_label,
+    binary_matrix_filename,
+    pairwise_filename,
+    edges_filename,
+    node_filename,
+    graphml_filename,
+    png_filename,
+    svg_filename,
+    pdf_filename
+):
+    """
+    Run ARG co-occurrence network analysis on one genome-type subset.
+
+    This function is deliberately independent for isolates and MAGs.
+    """
+
+    print()
+    print("=" * 80)
+    print(
+        "RUNNING NETWORK:",
+        analysis_label
+    )
+    print("=" * 80)
+    print()
+
+    n_genomes = len(input_df)
+
+    print(
+        "Genomes included:",
+        n_genomes
+    )
+
+    if n_genomes == 0:
+
+        print(
+            "No genomes available. Analysis skipped."
+        )
+
+        return {
+            "label": analysis_label,
+            "n_genomes": 0,
+            "retained_args": [],
+            "pairwise": pd.DataFrame(),
+            "edges": pd.DataFrame(),
+            "node_stats": pd.DataFrame(),
+            "graph": nx.Graph()
+        }
+
+
+    # -------------------------------------------------------------------------
+    # ARG prevalence
+    # -------------------------------------------------------------------------
+
+    arg_prevalence = {}
+
+    for arg in all_args:
+
+        count = sum(
+            arg in arg_set
+            for arg_set in input_df["_ARG_SET"]
+        )
+
+        arg_prevalence[arg] = count
+
+
+    prevalence_table = (
+        pd.DataFrame(
+            {
+                "ARG": list(arg_prevalence.keys()),
+                "Genome_count": list(
+                    arg_prevalence.values()
+                )
+            }
+        )
+        .sort_values(
+            ["Genome_count", "ARG"],
+            ascending=[False, True]
+        )
+        .reset_index(drop=True)
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Prevalence filter
+    # -------------------------------------------------------------------------
+
+    retained_args = sorted(
+        [
+            arg
+            for arg, count in arg_prevalence.items()
+            if count >= MIN_ARG_PREVALENCE
+        ]
+    )
+
+
+    excluded_args = sorted(
+        [
+            arg
+            for arg, count in arg_prevalence.items()
+            if count < MIN_ARG_PREVALENCE
+        ]
+    )
+
+
+    print(
+        "ARGs retained:",
+        len(retained_args)
+    )
+
+    print(
+        "ARGs excluded:",
+        len(excluded_args)
+    )
+
+    print()
+
+
+    if len(retained_args) < 2:
+
+        print(
+            "Fewer than two ARGs passed the prevalence threshold."
+        )
+
+        return {
+            "label": analysis_label,
+            "n_genomes": n_genomes,
+            "retained_args": retained_args,
+            "pairwise": pd.DataFrame(),
+            "edges": pd.DataFrame(),
+            "node_stats": pd.DataFrame(),
+            "graph": nx.Graph()
+        }
+
+
+    # -------------------------------------------------------------------------
+    # Binary ARG matrix
+    # -------------------------------------------------------------------------
+
+    arg_matrix = pd.DataFrame(
+        {
+            arg: input_df["_ARG_SET"].apply(
+                lambda x, a=arg: int(a in x)
+            )
+            for arg in retained_args
+        },
+        index=input_df.index
+    )
+
+
+    binary_metadata_columns = [
+        "Bacteria",
+        "Accession number",
+        "BioProject accession",
+        "BioSample accession",
+        "Assembly level",
+        "Sample",
+        "Location",
+        "Host",
+        "Genome type",
+        "Size (Mb)",
+        "CheckM completeness",
+        "CheckM contamination",
+        "Source"
+    ]
+
+
+    available_metadata_columns = [
+        col
+        for col in binary_metadata_columns
+        if col in input_df.columns
+    ]
+
+
+    binary_matrix = pd.concat(
+        [
+            input_df[
+                available_metadata_columns
+            ].reset_index(drop=True),
+
+            arg_matrix.reset_index(drop=True)
+        ],
+        axis=1
+    )
+
+
+    binary_matrix.to_excel(
+        os.path.join(
+            OUTPUT_DIR,
+            binary_matrix_filename
+        ),
+        index=False
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Pairwise Fisher exact tests
+    # -------------------------------------------------------------------------
+
+    print("Running pairwise Fisher exact tests...")
+
+    pair_results = []
+
+    for arg_a, arg_b in combinations(
+        retained_args,
+        2
+    ):
+
+        A = arg_matrix[arg_a].values
+
+        B = arg_matrix[arg_b].values
+
+
+        # 2x2 table
+        #
+        #                 B=1      B=0
+        # A=1              a        b
+        # A=0              c        d
+        #
+
+        a = int(
+            np.sum(
+                (A == 1) &
+                (B == 1)
+            )
+        )
+
+        b = int(
+            np.sum(
+                (A == 1) &
+                (B == 0)
+            )
+        )
+
+        c = int(
+            np.sum(
+                (A == 0) &
+                (B == 1)
+            )
+        )
+
+        d = int(
+            np.sum(
+                (A == 0) &
+                (B == 0)
+            )
+        )
+
+
+        contingency = [
+            [a, b],
+            [c, d]
+        ]
+
+
+        # Fisher exact test
+        fisher_or, p_value = fisher_exact(
+            contingency,
+            alternative="two-sided"
+        )
+
+
+        # Corrected OR
+        corrected_or = calculate_corrected_or(
+            a,
+            b,
+            c,
+            d
+        )
+
+
+        # Phi
+        phi = calculate_phi(
+            a,
+            b,
+            c,
+            d
+        )
+
+
+        # Jaccard
+        jaccard = calculate_jaccard(
+            a,
+            b,
+            c
+        )
+
+
+        # Expected co-occurrence
+        expected_cooccurrence = (
+            (a + b) *
+            (a + c)
+        ) / n_genomes
+
+
+        if expected_cooccurrence > 0:
+
+            cooccurrence_enrichment = (
+                a /
+                expected_cooccurrence
+            )
+
+        else:
+
+            cooccurrence_enrichment = np.nan
+
+
+        prevalence_a = int(A.sum())
+
+        prevalence_b = int(B.sum())
+
+
+        pair_results.append(
+            {
+                "Genome_set": analysis_label,
+
+                "ARG_A": arg_a,
+
+                "ARG_B": arg_b,
+
+                "ARG_A_prevalence":
+                    prevalence_a,
+
+                "ARG_B_prevalence":
+                    prevalence_b,
+
+                "Co_occurrence":
+                    a,
+
+                "A_only":
+                    b,
+
+                "B_only":
+                    c,
+
+                "Neither":
+                    d,
+
+                "Expected_cooccurrence":
+                    expected_cooccurrence,
+
+                "Co_occurrence_enrichment":
+                    cooccurrence_enrichment,
+
+                "Jaccard":
+                    jaccard,
+
+                "Phi":
+                    phi,
+
+                "OR_Fisher":
+                    fisher_or,
+
+                "OR_corrected":
+                    corrected_or,
+
+                "P_value":
+                    p_value
+            }
+        )
+
+
+    pairwise = pd.DataFrame(
+        pair_results
+    )
+
+
+    # -------------------------------------------------------------------------
+    # BH correction
+    # -------------------------------------------------------------------------
+
+    pairwise["FDR_BH"] = bh_fdr(
+        pairwise["P_value"].values
+    )
+
+
+    pairwise["Significant_FDR"] = (
+        pairwise["FDR_BH"] < ALPHA
+    )
+
+
+    pairwise["Positive_association"] = (
+        pairwise["OR_corrected"] > 1
+    )
+
+
+    pairwise["Network_edge"] = (
+        (pairwise["FDR_BH"] < ALPHA)
+        &
+        (pairwise["OR_corrected"] > 1)
+        &
+        (
+            pairwise["Co_occurrence"]
+            >= MIN_CO_OCCURRENCE
+        )
+    )
+
+
+    pairwise = pairwise.sort_values(
+        [
+            "Network_edge",
+            "FDR_BH",
+            "P_value",
+            "Co_occurrence"
+        ],
+        ascending=[
+            False,
+            True,
+            True,
+            False
+        ]
+    ).reset_index(drop=True)
+
+
+    # -------------------------------------------------------------------------
+    # Save pairwise table
+    # -------------------------------------------------------------------------
+
+    pairwise.to_excel(
+        os.path.join(
+            OUTPUT_DIR,
+            pairwise_filename
+        ),
+        index=False
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Significant network edges
+    # -------------------------------------------------------------------------
+
+    significant_edges = (
+        pairwise[
+            pairwise["Network_edge"]
+        ]
+        .copy()
+        .sort_values(
+            [
+                "FDR_BH",
+                "Co_occurrence"
+            ],
+            ascending=[
+                True,
+                False
+            ]
+        )
+    )
+
+
+    significant_edges.to_excel(
+        os.path.join(
+            OUTPUT_DIR,
+            edges_filename
+        ),
+        index=False
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Build network
+    # -------------------------------------------------------------------------
+
+    G = nx.Graph()
+
+
+    # All retained ARGs are nodes, including isolated nodes.
+    for arg in retained_args:
+
+        prevalence = int(
+            arg_prevalence[arg]
+        )
+
+        # IMPORTANT:
+        #
+        # arg_prevalence was calculated for the current subset.
+        #
+        # Therefore nodes represent only the genome set being analyzed.
+
+        G.add_node(
+            arg,
+            prevalence=prevalence,
+            prevalence_fraction=(
+                prevalence /
+                n_genomes
+            )
+        )
+
+
+    # Add statistically supported positive edges
+    for _, row in significant_edges.iterrows():
+
+        G.add_edge(
+            row["ARG_A"],
+            row["ARG_B"],
+
+            cooccurrence=int(
+                row["Co_occurrence"]
+            ),
+
+            expected_cooccurrence=float(
+                row["Expected_cooccurrence"]
+            ),
+
+            cooccurrence_enrichment=float(
+                row["Co_occurrence_enrichment"]
+            ),
+
+            jaccard=float(
+                row["Jaccard"]
+            ),
+
+            phi=float(
+                row["Phi"]
+            ),
+
+            odds_ratio=float(
+                row["OR_corrected"]
+            ),
+
+            fisher_or=float(
+                row["OR_Fisher"]
+            ),
+
+            p_value=float(
+                row["P_value"]
+            ),
+
+            fdr=float(
+                row["FDR_BH"]
+            )
+        )
+
+
+    # -------------------------------------------------------------------------
+    # Node statistics
+    # -------------------------------------------------------------------------
+
+    node_rows = []
+
+
+    for node in G.nodes():
+
+        neighbors = list(
+            G.neighbors(node)
+        )
+
+        degree = G.degree(node)
+
+        weighted_degree_phi = 0.0
+
+
+        for neighbor in neighbors:
+
+            edge_data = G.get_edge_data(
+                node,
+                neighbor
+            )
+
+            if edge_data is not None:
+
+                phi_value = edge_data.get(
+                    "phi",
+                    0
+                )
+
+                if np.isfinite(phi_value):
+
+                    weighted_degree_phi += abs(
+                        phi_value
+                    )
+
+
+        node_rows.append(
+            {
+                "Genome_set":
+                    analysis_label,
+
+                "ARG":
+                    node,
+
+                "Genome_count":
+                    int(
+                        arg_prevalence[node]
+                    ),
+
+                "Prevalence_percent":
+                    (
+                        100 *
+                        arg_prevalence[node] /
+                        n_genomes
+                    ),
+
+                "Degree":
+                    degree,
+
+                "Weighted_degree_abs_phi":
+                    weighted_degree_phi
+            }
+        )
+
+
+    node_stats = (
+        pd.DataFrame(node_rows)
+        .sort_values(
+            [
+                "Degree",
+                "Genome_count"
+            ],
+            ascending=[
+                False,
+                False
+            ]
+        )
+        .reset_index(drop=True)
+    )
+
+
+    node_stats.to_excel(
+        os.path.join(
+            OUTPUT_DIR,
+            node_filename
+        ),
+        index=False
+    )
+
+
+    # -------------------------------------------------------------------------
+    # GraphML
+    # -------------------------------------------------------------------------
+
+    nx.write_graphml(
+        G,
+        os.path.join(
+            OUTPUT_DIR,
+            graphml_filename
+        )
+    )
+
+
+    # -------------------------------------------------------------------------
+    # Network figure
+    # -------------------------------------------------------------------------
+
+    print("Drawing network...")
+
+    fig = plt.figure(
+        figsize=(14, 12)
+    )
+
+
+    if G.number_of_edges() > 0:
+
+        pos = nx.spring_layout(
+            G,
+            seed=RANDOM_SEED,
+            k=1.3 /
+              math.sqrt(
+                  max(
+                      G.number_of_nodes(),
+                      1
+                  )
+              ),
+            iterations=500
+        )
+
+
+        # Node size based on ARG prevalence
+        node_sizes = []
+
+        for node in G.nodes():
+
+            prevalence = (
+                arg_prevalence[node]
+            )
+
+            size = (
+                350
+                +
+                1800 *
+                math.sqrt(
+                    prevalence /
+                    n_genomes
+                )
+            )
+
+            node_sizes.append(
+                size
+            )
+
+
+        # Edge width based on absolute phi
+        edge_widths = []
+
+        for u, v, data in G.edges(
+            data=True
+        ):
+
+            phi_value = abs(
+                data.get(
+                    "phi",
+                    0
+                )
+            )
+
+            width = (
+                1.0
+                +
+                5.0 *
+                phi_value
+            )
+
+            edge_widths.append(
+                width
+            )
+
+
+        nx.draw_networkx_nodes(
+            G,
+            pos,
+
+            node_size=node_sizes,
+
+            alpha=0.90,
+
+            linewidths=1.0,
+
+            edgecolors="black"
+        )
+
+
+        nx.draw_networkx_edges(
+            G,
+            pos,
+
+            width=edge_widths,
+
+            alpha=0.65
+        )
+
+
+        nx.draw_networkx_labels(
+            G,
+            pos,
+
+            font_size=8,
+
+            font_weight="bold"
+        )
+
+
+    else:
+
+        plt.text(
+            0.5,
+            0.5,
+
+            (
+                "No statistically supported "
+                "ARG co-occurrence edges"
+            ),
+
+            ha="center",
+            va="center",
+
+            fontsize=16
+        )
+
+
+    plt.title(
+        (
+            "ARG Co-occurrence Network — "
+            + analysis_label
+        ),
+
+        fontsize=18,
+
+        fontweight="bold"
+    )
+
+
+    plt.axis("off")
+
+    plt.tight_layout()
+
+
+    # -------------------------------------------------------------------------
+    # PNG
+    # -------------------------------------------------------------------------
+
+    plt.savefig(
+        os.path.join(
+            OUTPUT_DIR,
+            png_filename
+        ),
+
+        dpi=DPI,
+
+        bbox_inches="tight"
+    )
+
+
+    # -------------------------------------------------------------------------
+    # SVG
+    # -------------------------------------------------------------------------
+    #
+    # SVG is vector format and is therefore preferred for manuscript
+    # figures and subsequent editing in Illustrator/Inkscape.
+    #
+
+    plt.savefig(
+        os.path.join(
+            OUTPUT_DIR,
+            svg_filename
+        ),
+
+        format="svg",
+
+        bbox_inches="tight"
+    )
+
+
+    # -------------------------------------------------------------------------
+    # PDF
+    # -------------------------------------------------------------------------
+
+    plt.savefig(
+        os.path.join(
+            OUTPUT_DIR,
+            pdf_filename
+        ),
+
+        format="pdf",
+
+        bbox_inches="tight"
+    )
+
+
+    plt.close(fig)
+
+
+    # -------------------------------------------------------------------------
+    # Console summary
+    # -------------------------------------------------------------------------
+
+    print()
+    print(
+        "Network:",
+        analysis_label
+    )
+
+    print(
+        "Genomes:",
+        n_genomes
+    )
+
+    print(
+        "ARGs retained:",
+        len(retained_args)
+    )
+
+    print(
+        "ARG pairs tested:",
+        len(pairwise)
+    )
+
+    print(
+        "FDR-significant pairs:",
+        int(
+            pairwise[
+                "Significant_FDR"
+            ].sum()
+        )
+    )
+
+    print(
+        "Primary network edges:",
+        int(
+            pairwise[
+                "Network_edge"
+            ].sum()
+        )
+    )
+
+    print(
+        "Network nodes:",
+        G.number_of_nodes()
+    )
+
+    print(
+        "Network connected edges:",
+        G.number_of_edges()
+    )
+
+    print()
+
+
+    return {
+        "label": analysis_label,
+
+        "n_genomes":
+            n_genomes,
+
+        "retained_args":
+            retained_args,
+
+        "pairwise":
+            pairwise,
+
+        "edges":
+            significant_edges,
+
+        "node_stats":
+            node_stats,
+
+        "graph":
+            G
+    }
+
+
+# =============================================================================
+# 12. CREATE ISOLATE AND MAG DATASETS
+# =============================================================================
+
+isolates = (
+    df.loc[isolate_mask]
+    .copy()
+    .reset_index(drop=True)
+)
+
+mags = (
+    df.loc[mag_mask]
+    .copy()
+    .reset_index(drop=True)
+)
+
+
+# =============================================================================
+# 13. PRIMARY ANALYSIS — ISOLATE GENOMES
+# =============================================================================
+#
+# This is the manuscript primary network.
+#
+# MAGs are explicitly excluded.
+#
+# =============================================================================
+
+isolate_results = run_network_analysis(
+    input_df=isolates,
+
+    analysis_label="Isolate genomes",
+
+    binary_matrix_filename=
+        "01_isolate_ARG_binary_matrix.xlsx",
+
+    pairwise_filename=
+        "02_isolate_pairwise_statistics.xlsx",
+
+    edges_filename=
+        "03_isolate_significant_edges.xlsx",
+
+    node_filename=
+        "04_isolate_node_statistics.xlsx",
+
+    graphml_filename=
+        "05_isolate_ARG_cooccurrence_network.graphml",
+
+    png_filename=
+        "06_isolate_ARG_cooccurrence_network.png",
+
+    svg_filename=
+        "07_isolate_ARG_cooccurrence_network.svg",
+
+    pdf_filename=
+        "08_isolate_ARG_cooccurrence_network.pdf"
+)
+
+
+# =============================================================================
+# 14. SENSITIVITY ANALYSIS — MAGs ONLY
+# =============================================================================
+#
+# MAGs are analyzed independently.
+#
+# This is NOT a pooled isolate+MAG analysis.
+#
+# =============================================================================
+
+mag_results = run_network_analysis(
+    input_df=mags,
+
+    analysis_label="MAGs",
+
+    binary_matrix_filename=
+        "09_MAG_ARG_binary_matrix.xlsx",
+
+    pairwise_filename=
+        "10_MAG_pairwise_statistics.xlsx",
+
+    edges_filename=
+        "11_MAG_significant_edges.xlsx",
+
+    node_filename=
+        "12_MAG_node_statistics.xlsx",
+
+    graphml_filename=
+        "13_MAG_ARG_cooccurrence_network.graphml",
+
+    png_filename=
+        "14_MAG_ARG_cooccurrence_network.png",
+
+    svg_filename=
+        "15_MAG_ARG_cooccurrence_network.svg",
+
+    pdf_filename=
+        "16_MAG_ARG_cooccurrence_network.pdf"
+)
+
+
+# =============================================================================
+# 15. COMPARE ISOLATE AND MAG NETWORK EDGES
+# =============================================================================
+
+print("=" * 80)
+print("COMPARING ISOLATE AND MAG NETWORKS")
+print("=" * 80)
+print()
+
+
+isolate_edges = isolate_results["edges"].copy()
+
+mag_edges = mag_results["edges"].copy()
+
+
+def make_edge_key(row):
+
+    return tuple(
+        sorted(
+            [
+                str(row["ARG_A"]),
+                str(row["ARG_B"])
+            ]
+        )
+    )
+
+
+isolate_edge_keys = set()
+
+for _, row in isolate_edges.iterrows():
+
+    isolate_edge_keys.add(
+        make_edge_key(row)
+    )
+
+
+mag_edge_keys = set()
+
+for _, row in mag_edges.iterrows():
+
+    mag_edge_keys.add(
+        make_edge_key(row)
+    )
+
+
+shared_edges = (
+    isolate_edge_keys &
+    mag_edge_keys
+)
+
+isolate_specific_edges = (
+    isolate_edge_keys -
+    mag_edge_keys
+)
+
+mag_specific_edges = (
+    mag_edge_keys -
+    isolate_edge_keys
+)
+
+
+comparison_rows = []
+
+
+all_edge_keys = sorted(
+    isolate_edge_keys |
+    mag_edge_keys
+)
+
+
+for edge_key in all_edge_keys:
+
+    arg_a = edge_key[0]
+
+    arg_b = edge_key[1]
+
+
+    isolate_row = isolate_edges[
+        (
+            isolate_edges["ARG_A"].astype(str)
+            .combine(
+                isolate_edges["ARG_B"].astype(str),
+                lambda x, y:
+                    tuple(sorted([x, y]))
+            )
+            == edge_key
+        )
+    ]
+
+
+    mag_row = mag_edges[
+        (
+            mag_edges["ARG_A"].astype(str)
+            .combine(
+                mag_edges["ARG_B"].astype(str),
+                lambda x, y:
+                    tuple(sorted([x, y]))
+            )
+            == edge_key
+        )
+    ]
+
+
+    isolate_fdr = np.nan
+
+    isolate_or = np.nan
+
+    isolate_cooccurrence = np.nan
+
+
+    if len(isolate_row) > 0:
+
+        isolate_fdr = float(
+            isolate_row.iloc[0]["FDR_BH"]
+        )
+
+        isolate_or = float(
+            isolate_row.iloc[0]["OR_corrected"]
+        )
+
+        isolate_cooccurrence = int(
+            isolate_row.iloc[0]["Co_occurrence"]
+        )
+
+
+    mag_fdr = np.nan
+
+    mag_or = np.nan
+
+    mag_cooccurrence = np.nan
+
+
+    if len(mag_row) > 0:
+
+        mag_fdr = float(
+            mag_row.iloc[0]["FDR_BH"]
+        )
+
+        mag_or = float(
+            mag_row.iloc[0]["OR_corrected"]
+        )
+
+        mag_cooccurrence = int(
+            mag_row.iloc[0]["Co_occurrence"]
+        )
+
+
+    if edge_key in shared_edges:
+
+        classification = "Shared"
+
+    elif edge_key in isolate_specific_edges:
+
+        classification = "Isolate-specific"
+
+    else:
+
+        classification = "MAG-specific"
+
+
+    comparison_rows.append(
+        {
+            "ARG_A":
+                arg_a,
+
+            "ARG_B":
+                arg_b,
+
+            "Classification":
+                classification,
+
+            "Isolate_cooccurrence":
+                isolate_cooccurrence,
+
+            "Isolate_OR":
+                isolate_or,
+
+            "Isolate_FDR":
+                isolate_fdr,
+
+            "MAG_cooccurrence":
+                mag_cooccurrence,
+
+            "MAG_OR":
+                mag_or,
+
+            "MAG_FDR":
+                mag_fdr
+        }
+    )
+
+
+edge_comparison = pd.DataFrame(
+    comparison_rows
+)
+
+
+edge_comparison.to_excel(
+    os.path.join(
+        OUTPUT_DIR,
+        "17_network_edge_comparison.xlsx"
+    ),
+    index=False
+)
+
+
+# =============================================================================
+# 16. NETWORK SUMMARY
+# =============================================================================
+
+summary_rows = [
+    {
+        "Genome_set":
+            "All curated genomes",
+
+        "Genome_count":
+            len(df),
+
+        "ARGs_retained":
+            np.nan,
+
+        "ARG_pairs_tested":
+            np.nan,
+
+        "FDR_significant_pairs":
+            np.nan,
+
+        "Network_edges":
+            np.nan
+    },
+
+    {
+        "Genome_set":
+            "Isolate genomes — PRIMARY",
+
+        "Genome_count":
+            isolate_results["n_genomes"],
+
+        "ARGs_retained":
+            len(
+                isolate_results["retained_args"]
+            ),
+
+        "ARG_pairs_tested":
+            len(
+                isolate_results["pairwise"]
+            ),
+
+        "FDR_significant_pairs":
+            int(
+                isolate_results["pairwise"][
+                    "Significant_FDR"
+                ].sum()
+            ),
+
+        "Network_edges":
+            len(
+                isolate_results["edges"]
+            )
+    },
+
+    {
+        "Genome_set":
+            "MAGs — SENSITIVITY",
+
+        "Genome_count":
+            mag_results["n_genomes"],
+
+        "ARGs_retained":
+            len(
+                mag_results["retained_args"]
+            ),
+
+        "ARG_pairs_tested":
+            len(
+                mag_results["pairwise"]
+            ),
+
+        "FDR_significant_pairs":
+            int(
+                mag_results["pairwise"][
+                    "Significant_FDR"
+                ].sum()
+            ),
+
+        "Network_edges":
+            len(
+                mag_results["edges"]
+            )
+    }
+]
+
+
+network_summary = pd.DataFrame(
+    summary_rows
+)
+
+
+network_summary.to_excel(
+    os.path.join(
+        OUTPUT_DIR,
+        "18_network_summary.xlsx"
+    ),
+    index=False
+)
+
+
+# =============================================================================
+# 17. README / METHODS SUMMARY
+# =============================================================================
+
+summary_lines = []
+
+summary_lines.append(
+    "ARG CO-OCCURRENCE NETWORK ANALYSIS"
+)
+
+summary_lines.append(
+    "=" * 70
+)
+
+summary_lines.append("")
+
+summary_lines.append(
+    "Dataset"
+)
+
+summary_lines.append(
+    "Total curated genomes: {}".format(
+        len(df)
+    )
+)
+
+summary_lines.append(
+    "Isolate genomes: {}".format(
+        n_isolates
+    )
+)
+
+summary_lines.append(
+    "MAGs: {}".format(
+        n_mags
+    )
+)
+
+summary_lines.append("")
+
+summary_lines.append(
+    "Primary analysis"
+)
+
+summary_lines.append(
+    "The primary ARG co-occurrence network was constructed "
+    "using isolate genomes only."
+)
+
+summary_lines.append(
+    "MAGs were excluded from the primary network and "
+    "were not pooled with isolate genomes."
+)
+
+summary_lines.append("")
+
+summary_lines.append(
+    "MAG sensitivity analysis"
+)
+
+summary_lines.append(
+    "MAGs were analyzed separately as an independent "
+    "sensitivity network."
+)
+
+summary_lines.append("")
+
+summary_lines.append(
+    "Statistical framework"
+)
+
+summary_lines.append(
+    "Binary ARG presence/absence"
+)
+
+summary_lines.append(
+    "Minimum ARG prevalence: {}".format(
+        MIN_ARG_PREVALENCE
+    )
+)
+
+summary_lines.append(
+    "Pairwise Fisher exact tests"
+)
+
+summary_lines.append(
+    "Benjamini-Hochberg FDR correction"
+)
+
+summary_lines.append(
+    "Network criterion: FDR < 0.05, OR > 1, "
+    "and co-occurrence >= {}".format(
+        MIN_CO_OCCURRENCE
+    )
+)
+
+summary_lines.append("")
+
+summary_lines.append(
+    "Primary isolate network"
+)
+
+summary_lines.append(
+    "ARGs retained: {}".format(
+        len(
+            isolate_results["retained_args"]
+        )
+    )
+)
+
+summary_lines.append(
+    "Pairs tested: {}".format(
+        len(
+            isolate_results["pairwise"]
+        )
+    )
+)
+
+summary_lines.append(
+    "FDR-significant pairs: {}".format(
+        int(
+            isolate_results["pairwise"][
+                "Significant_FDR"
+            ].sum()
+        )
+    )
+)
+
+summary_lines.append(
+    "Network edges: {}".format(
+        len(
+            isolate_results["edges"]
+        )
+    )
+)
+
+summary_lines.append("")
+
+summary_lines.append(
+    "MAG sensitivity network"
+)
+
+summary_lines.append(
+    "ARGs retained: {}".format(
+        len(
+            mag_results["retained_args"]
+        )
+    )
+)
+
+summary_lines.append(
+    "Pairs tested: {}".format(
+        len(
+            mag_results["pairwise"]
+        )
+    )
+)
+
+summary_lines.append(
+    "FDR-significant pairs: {}".format(
+        int(
+            mag_results["pairwise"][
+                "Significant_FDR"
+            ].sum()
+        )
+    )
+)
+
+summary_lines.append(
+    "Network edges: {}".format(
+        len(
+            mag_results["edges"]
+        )
+    )
+)
+
+summary_lines.append("")
+
+summary_lines.append(
+    "Network interpretation"
+)
+
+summary_lines.append(
+    "Edges represent statistically supported positive "
+    "ARG associations based on pairwise Fisher exact tests."
+)
+
+summary_lines.append(
+    "The network does NOT demonstrate physical linkage, "
+    "co-localization, plasmid carriage, horizontal transfer, "
+    "or a shared mobile genetic element."
+)
+
+summary_lines.append(
+    "The MAG network is a separate sensitivity analysis "
+    "and should not be interpreted as a pooled estimate "
+    "with isolate genomes."
+)
+
+summary_lines.append("")
+
+summary_lines.append(
+    "SVG figures"
+)
+
+summary_lines.append(
+    "The isolate and MAG networks were exported as SVG "
+    "vector graphics for manuscript preparation."
+)
+
+
+summary_text = "\n".join(
+    summary_lines
+)
+
+
+with open(
+    os.path.join(
+        OUTPUT_DIR,
+        "19_README_summary.txt"
+    ),
+    "w",
+    encoding="utf-8"
+) as f:
+
+    f.write(
+        summary_text
+    )
+
+
+# =============================================================================
+# 18. FINAL CONSOLE OUTPUT
+# =============================================================================
+
+print()
+print("=" * 80)
 print("ANALYSIS COMPLETE")
-print("="*60)
-print(f"\nOutput files are in: {folder}")
-print("  - network_metrics.xlsx (all metrics and edge lists)")
-print("  - network_*.png (network plots)")
-print("  - heatmap_*.png (community heatmaps)")
+print("=" * 80)
+print()
+
+print(summary_text)
+
+print()
+
+print("Output directory:")
+print(OUTPUT_DIR)
+
+print()
+
+print("Primary figure:")
+print(
+    os.path.join(
+        OUTPUT_DIR,
+        "07_isolate_ARG_cooccurrence_network.svg"
+    )
+)
+
+print()
+
+print("MAG sensitivity figure:")
+print(
+    os.path.join(
+        OUTPUT_DIR,
+        "15_MAG_ARG_cooccurrence_network.svg"
+    )
+)
+
+print()
+
+print("=" * 80)
+print("IMPORTANT")
+print("=" * 80)
+
+print(
+    """
+The primary ARG co-occurrence network uses isolate genomes only.
+
+MAGs are analyzed independently in a separate sensitivity network.
+
+Therefore, no ARG co-occurrence estimate in the primary network
+is based on pooling isolate genomes and MAGs.
+
+Network edges represent statistical ARG associations only.
+They do not demonstrate physical linkage, co-localization,
+plasmid carriage, horizontal transfer, or a common mobile
+genetic element.
+"""
+)
+
+print()
+print("Done.")
