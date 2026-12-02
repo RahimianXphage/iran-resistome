@@ -1,5 +1,5 @@
 # iran-resistome
-R and Python code for statistical analyses, co-occurrence networks, ordination, and Firth penalized logistic regression used in the genomic surveillance of the Iranian resistome (874 bacterial genomes).
+R and Python code for statistical analyses, co-occurrence networks, ordination, and Firth penalized logistic regression used in the genomic analysis of the Iranian bacteria (585 bacterial genomes).
 # Statistical Analyses for the Genomic Surveillance of the Iranian Resistome
 This repository contains the **complete statistical analysis code** used in the comprehensive resistome survey of all 874 publicly available bacterial genomes from Iran. 
 
