@@ -1,725 +1,884 @@
-import pandas as pd
-import numpy as np
+===============================================================================
+RESISTOME ORDINATION AND COMPOSITIONAL ANALYSIS
+===============================================================================
+
+Reviewer-aligned analysis of binary ARG presence/absence profiles.
+
+Primary analysis:
+    478 isolate genomes only.
+
+Sensitivity analysis:
+    107 metagenome-assembled genomes (MAGs), analysed separately.
+
+The isolate and MAG datasets are never pooled for source-level inference.
+
+Methods:
+    - Parse ARG_list as binary presence/absence.
+    - Retain ARGs detected in >= 5 of all 585 genomes.
+      This common feature set is used in both genome-type strata.
+    - Jaccard dissimilarity.
+    - Classical PCoA. Axis percentages are calculated over positive
+      eigenvalues and should be interpreted as positive-eigenvalue
+      proportions, not as ordinary Euclidean variance fractions.
+    - One-factor PERMANOVA with 999 unrestricted permutations.
+    - Centroid-based PERMDISP on Lingoes-corrected PCoA coordinates,
+      with 999 label permutations and small-sample bias adjustment.
+    - Source-level ARG prevalence and pairwise mean Jaccard distances.
+    - Spearman correlations of PCoA axes with ARG richness and genome size.
+    - Optional assembly-level sensitivity analysis within isolates.
+
+Important:
+    Source-level PERMANOVA is an unadjusted association test. It does not
+    establish a taxonomy-independent or causal source effect. Source and
+    species may be confounded. PERMDISP is reported alongside PERMANOVA.
+
+Python 3.8+
+Required: pandas, numpy, scipy, matplotlib, openpyxl
+===============================================================================
+"""
+
 import os
-import glob
 import re
-import networkx as nx
-import matplotlib.pyplot as plt
-from scipy.stats import fisher_exact, norm, chi2
-from statsmodels.stats.multitest import multipletests
-from itertools import combinations
-from scipy.spatial.distance import pdist, squareform
 import warnings
-warnings.filterwarnings('ignore')
+from itertools import combinations
 
-# Try to import skbio
-try:
-    from skbio.stats.ordination import pcoa
-    from skbio import DistanceMatrix
-    from skbio.stats.distance import permanova, permdisp
-    SKBIO_AVAILABLE = True
-except ImportError:
-    SKBIO_AVAILABLE = False
-    print("scikit-bio not installed. Using fallback PCoA and skipping PERMANOVA.")
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
 
-# =============================================================================
-# 0. Configuration
-# =============================================================================
-MIN_OCC_GLOBAL = 5          # 1.2% of 874 strains – justified as rare ARG filter
-MIN_OCC_SUB = 3
-FDR_ALPHA = 0.05
-MIN_STRAINS_SOURCE = 10
-MIN_SHARED_GENOMES = 2      # minimum co‑occurrence count for an edge
+from scipy.spatial.distance import pdist, squareform
+from scipy.linalg import eigh
+from scipy.stats import spearmanr
 
-# =============================================================================
-# 1. Folder and file matching
-# =============================================================================
-folder = r"D:\Projects\Iran native\Iran AMR\stats\PCA"
-all_excel = glob.glob(os.path.join(folder, "*.xlsx"))
+# ----------------------------- USER SETTINGS --------------------------------
 
-print("All Excel files found:")
-for f in all_excel:
-    print("  " + os.path.basename(f))
+INPUT_FILE = (
+    r"D:\Projects\Iran native\Iran AMR\perfect merged excells"
+    r"\Result1\ARG_burden_analysis_results.xlsx"
+)
+SHEET_NAME = "Genome_level"
 
-def extract_category(filename):
-    base = os.path.splitext(filename)[0].strip()
-    general_patterns = [r'^Inf_', r'^Inf ', r'^Inf-', r'^General_', r'^General ']
-    is_general = False
-    cat = base
-    for pat in general_patterns:
-        if re.match(pat, base, re.IGNORECASE):
-            cat = re.sub(pat, '', base, flags=re.IGNORECASE)
-            is_general = True
-            break
-    if not is_general:
-        arg_suffixes = ['_ARG', ' ARG', '_arg', ' arg']
-        for suf in arg_suffixes:
-            if base.endswith(suf):
-                cat = base[:-len(suf)]
-                break
-    cat = cat.strip().strip('_').strip()
-    return cat, is_general
-
-arg_files = []
-general_files = []
-for f in all_excel:
-    cat, is_gen = extract_category(os.path.basename(f))
-    if is_gen:
-        general_files.append((cat, f))
-    else:
-        if "network_metrics" in os.path.basename(f) or "~$" in os.path.basename(f) or "pcoa" in os.path.basename(f).lower() or "top_hubs" in os.path.basename(f):
-            continue
-        arg_files.append((cat, f))
-
-arg_dict = dict(arg_files)
-gen_dict = dict(general_files)
-categories = sorted(set(arg_dict.keys()) & set(gen_dict.keys()))
-print(f"\nMatched categories: {categories}")
-if not categories:
-    raise ValueError("No matching categories found.")
-
-# =============================================================================
-# 2. Clean strain names
-# =============================================================================
-def clean_strain_name(name):
-    if not isinstance(name, str):
-        return name
-    name = name.strip()
-    name = re.sub(r'\s+strain\s*', ' ', name, flags=re.IGNORECASE)
-    name = re.sub(r'\s+sp\.?\s*', ' ', name, flags=re.IGNORECASE)
-    name = re.sub(r'\s+', ' ', name)
-    name = name.strip(' .')
-    return name.lower()
-
-# =============================================================================
-# 3. Read general files: strain → category
-# =============================================================================
-strain_to_cat = {}
-cat_strain_count = {}
-for cat in categories:
-    gen_path = gen_dict[cat]
-    gen_df = pd.read_excel(gen_path)
-    strain_col = None
-    for col in ['Bacteria', 'Strain', 'Name', 'Organism']:
-        if col in gen_df.columns:
-            strain_col = col
-            break
-    if strain_col is None:
-        strain_col = gen_df.columns[0]
-    for s in gen_df[strain_col].dropna():
-        clean_s = clean_strain_name(s)
-        strain_to_cat[clean_s] = cat
-    cat_strain_count[cat] = len(gen_df)
-
-total_strains = sum(cat_strain_count.values())
-print(f"\nTotal strains across all categories: {total_strains}")
-all_strains = set(strain_to_cat.keys())
-print(f"Total unique strains: {len(all_strains)}")
-
-# =============================================================================
-# 4. Read ARG files: build strain → set of ARGs
-# =============================================================================
-arg_occurrences = {}
-for cat in categories:
-    arg_path = arg_dict[cat]
-    arg_df = pd.read_excel(arg_path)
-    if 'Bacteria' not in arg_df.columns:
-        for col in ['Bacteria', 'Strain', 'Name', 'Organism']:
-            if col in arg_df.columns:
-                arg_df.rename(columns={col: 'Bacteria'}, inplace=True)
-                break
-        else:
-            arg_df.rename(columns={arg_df.columns[0]: 'Bacteria'}, inplace=True)
-    if 'ARG' not in arg_df.columns:
-        possible_arg_cols = ['ARG', 'Gene', 'Resistance gene', 'Name']
-        found = None
-        for col in possible_arg_cols:
-            if col in arg_df.columns:
-                found = col
-                break
-        if found is None:
-            raise ValueError(f"No ARG column found in {arg_path}")
-        arg_df.rename(columns={found: 'ARG'}, inplace=True)
-
-    for row in arg_df.itertuples(index=False):
-        strain = clean_strain_name(getattr(row, 'Bacteria'))
-        if strain not in all_strains:
-            continue
-        arg = str(getattr(row, 'ARG')).strip()
-        if strain not in arg_occurrences:
-            arg_occurrences[strain] = set()
-        arg_occurrences[strain].add(arg)
-
-arg_to_strains = {}
-for strain, args in arg_occurrences.items():
-    for arg in args:
-        arg_to_strains.setdefault(arg, set()).add(strain)
-
-print(f"Number of strains with ARG: {len(arg_occurrences)}")
-print(f"Number of unique ARGs: {len(arg_to_strains)}")
-
-# Filter ARGs with overall count >= MIN_OCC_GLOBAL
-args_global = [arg for arg, strains in arg_to_strains.items() if len(strains) >= MIN_OCC_GLOBAL]
-print(f"ARGs retained (occ >= {MIN_OCC_GLOBAL}): {len(args_global)}")
-arg_to_strains_global = {arg: arg_to_strains[arg] for arg in args_global}
-
-# =============================================================================
-# 5. Helper functions for odds ratio
-# =============================================================================
-def odds_ratio_haldane(a, b, c, d):
-    a_ = a + 0.5
-    b_ = b + 0.5
-    c_ = c + 0.5
-    d_ = d + 0.5
-    return (a_ * d_) / (b_ * c_)
-
-def odds_ratio_ci(a, b, c, d, alpha=0.05):
-    a_ = a + 0.5
-    b_ = b + 0.5
-    c_ = c + 0.5
-    d_ = d + 0.5
-    or_ = (a_ * d_) / (b_ * c_)
-    se = np.sqrt(1/a_ + 1/b_ + 1/c_ + 1/d_)
-    z = norm.ppf(1 - alpha/2)
-    log_or = np.log(or_)
-    lower = np.exp(log_or - z * se)
-    upper = np.exp(log_or + z * se)
-    return lower, upper
-
-# =============================================================================
-# 6. Build co-occurrence network (with MIN_SHARED_GENOMES threshold)
-# =============================================================================
-def build_cooccurrence_network(arg_to_strains_full, strain_set,
-                               min_occ=5, fdr_alpha=0.05,
-                               min_shared=2,
-                               network_name="Network"):
-    arg_sub = {}
-    for arg, strains in arg_to_strains_full.items():
-        intersect = strains.intersection(strain_set)
-        if len(intersect) >= min_occ:
-            arg_sub[arg] = intersect
-
-    args = sorted(arg_sub.keys())
-    if len(args) < 2:
-        print(f"  {network_name}: Too few ARGs ({len(args)}). Skipping.")
-        return nx.Graph(), {}, []
-
-    n_strains = len(strain_set)
-    print(f"  {network_name}: {len(args)} ARGs, {n_strains} strains")
-
-    presence = {arg: arg_sub[arg] for arg in args}
-    edges_data = []
-    p_vals = []
-
-    for a1, a2 in combinations(args, 2):
-        set1, set2 = presence[a1], presence[a2]
-        a = len(set1 & set2)
-        b = len(set1 - set2)
-        c = len(set2 - set1)
-        d = n_strains - a - b - c
-
-        # Require at least min_shared co-occurrences
-        if a < min_shared:
-            continue
-
-        table = [[a, b], [c, d]]
-        try:
-            or_val, p = fisher_exact(table, alternative='greater')
-        except ValueError:
-            continue
-
-        or_haldane = odds_ratio_haldane(a, b, c, d)
-        if or_haldane <= 1:
-            continue
-
-        ci_low, ci_high = odds_ratio_ci(a, b, c, d)
-        log_or = np.log2(or_haldane)
-        weight = log_or if log_or > 0 else 0
-
-        edges_data.append({
-            'ARG1': a1,
-            'ARG2': a2,
-            'shared_genomes': a,
-            'OR_raw': or_val,
-            'OR_haldane': or_haldane,
-            'log2_OR': weight,
-            'CI_lower': ci_low,
-            'CI_upper': ci_high,
-            'p_value': p
-        })
-        p_vals.append(p)
-
-    if not p_vals:
-        print(f"  {network_name}: No significant pairs (min_shared={min_shared}).")
-        return nx.Graph(), {}, []
-
-    reject, p_adj, _, _ = multipletests(p_vals, alpha=fdr_alpha, method='fdr_bh')
-
-    G = nx.Graph()
-    for arg in args:
-        G.add_node(arg, prevalence=len(presence[arg]) / n_strains)
-
-    sig_edges = []
-    for i, (edge_dict, p_adj_val, rejected) in enumerate(zip(edges_data, p_adj, reject)):
-        if rejected:
-            a1, a2 = edge_dict['ARG1'], edge_dict['ARG2']
-            association = edge_dict['log2_OR']
-            distance = 1 / edge_dict['OR_haldane']
-            G.add_edge(a1, a2,
-                       association=association,
-                       distance=distance,
-                       shared_genomes=edge_dict['shared_genomes'],
-                       OR_haldane=edge_dict['OR_haldane'],
-                       CI_lower=edge_dict['CI_lower'],
-                       CI_upper=edge_dict['CI_upper'],
-                       p_adj=p_adj_val)
-            sig_edges.append(edge_dict)
-            edge_dict['p_adj'] = p_adj_val
-
-    print(f"  {network_name}: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
-    return G, presence, sig_edges
-
-# =============================================================================
-# 7. Compute network metrics (with centralisation and component sizes)
-# =============================================================================
-def compute_network_metrics(G):
-    if G.number_of_nodes() == 0:
-        return {}, {}
-
-    G_connected = G.copy()
-    isolates = list(nx.isolates(G_connected))
-    G_connected.remove_nodes_from(isolates)
-
-    deg = dict(G.degree())
-    if G.edges():
-        wdeg = {n: sum(G[n][nb]['association'] for nb in G[n]) for n in G.nodes()}
-    else:
-        wdeg = {n: 0 for n in G.nodes()}
-
-    # Centrality
-    betweenness = nx.betweenness_centrality(G, weight='distance') if G.edges() else {n: 0 for n in G.nodes()}
-    degree_centrality = nx.degree_centrality(G)
-    closeness_centrality = nx.closeness_centrality(G, distance='distance') if G.edges() else {n: 0 for n in G.nodes()}
-    eigenvector_centrality = nx.eigenvector_centrality(G, weight='association') if G.edges() else {n: 0 for n in G.nodes()}
-
-    # Network centralisation (degree-based)
-    if G.edges() and len(G.nodes()) > 1:
-        max_deg = max(degree_centrality.values())
-        centralisation = sum(max_deg - v for v in degree_centrality.values()) / (len(G.nodes()) - 1)
-    else:
-        centralisation = 0
-
-    # Clustering (association)
-    clust = nx.clustering(G, weight='association') if G.edges() else {n: 0 for n in G.nodes()}
-
-    # Modularity
-    if G.number_of_edges() == 0:
-        mod = 0
-        comm = {n: 0 for n in G.nodes()}
-        num_communities = 1
-    else:
-        try:
-            import community.community_louvain as community_louvain
-            partition = community_louvain.best_partition(G, weight='association')
-            mod = community_louvain.modularity(partition, G, weight='association')
-            comm = partition
-            num_communities = len(set(comm.values()))
-        except ImportError:
-            try:
-                from networkx.algorithms.community import greedy_modularity_communities
-                communities = list(greedy_modularity_communities(G, weight='association'))
-                mod = nx.algorithms.community.modularity(G, communities, weight='association')
-                comm = {}
-                for i, comm_set in enumerate(communities):
-                    for node in comm_set:
-                        comm[node] = i
-                num_communities = len(communities)
-            except Exception:
-                mod = 0
-                comm = {n: 0 for n in G.nodes()}
-                num_communities = 1
-
-    # Component sizes
-    components = list(nx.connected_components(G))
-    component_sizes = sorted([len(c) for c in components], reverse=True)
-
-    # Largest component
-    largest_cc = max(components, key=len) if components else set()
-    Gcc = G.subgraph(largest_cc).copy() if largest_cc else nx.Graph()
-
-    # Average shortest path (distance)
-    avg_shortest_path = nx.average_shortest_path_length(Gcc, weight='distance') if (len(largest_cc) > 1 and Gcc.number_of_edges() > 0) else np.nan
-
-    # Weighted diameter using Dijkstra
-    if len(largest_cc) > 1 and Gcc.number_of_edges() > 0:
-        lengths = dict(nx.all_pairs_dijkstra_path_length(Gcc, weight='distance'))
-        max_len = 0
-        for u in lengths:
-            for v in lengths[u]:
-                if v != u and lengths[u][v] > max_len:
-                    max_len = lengths[u][v]
-        diameter = max_len
-    else:
-        diameter = np.nan
-
-    density_full = nx.density(G)
-    density_connected = nx.density(G_connected) if G_connected.number_of_nodes() > 0 else 0
-
-    global_metrics = {
-        'num_nodes': G.number_of_nodes(),
-        'num_edges': G.number_of_edges(),
-        'density_full': density_full,
-        'density_connected': density_connected,
-        'avg_degree': np.mean(list(deg.values())) if deg else 0,
-        'avg_weighted_degree': np.mean(list(wdeg.values())) if wdeg else 0,
-        'modularity': mod,
-        'num_communities': num_communities,
-        'connected_components': len(components),
-        'largest_component_size': len(largest_cc),
-        'component_sizes': component_sizes,
-        'avg_clustering': nx.average_clustering(G, weight='association') if G.edges() else 0,
-        'avg_shortest_path': avg_shortest_path,
-        'diameter': diameter,
-        'centralisation': centralisation
-    }
-
-    node_metrics = {
-        'degree': deg,
-        'weighted_degree': wdeg,
-        'degree_centrality': degree_centrality,
-        'betweenness': betweenness,
-        'closeness': closeness_centrality,
-        'eigenvector': eigenvector_centrality,
-        'clustering': clust,
-        'community': comm,
-        'prevalence': {n: G.nodes[n].get('prevalence', 0) for n in G.nodes()}
-    }
-
-    return global_metrics, node_metrics
-
-# =============================================================================
-# 8. Build networks (per source + overall)
-# =============================================================================
-print("\n" + "="*60)
-print("BUILDING NETWORKS")
-print("="*60)
-
-source_networks = {}
-for cat in categories:
-    cat_strains = {s for s, c in strain_to_cat.items() if c == cat}
-    if len(cat_strains) < MIN_STRAINS_SOURCE:
-        print(f"\n{cat}: Too few strains ({len(cat_strains)}). Skipping.")
-        continue
-    print(f"\n--- {cat} ---")
-    G, presence, sig_edges = build_cooccurrence_network(
-        arg_to_strains_global, cat_strains,
-        min_occ=MIN_OCC_SUB,
-        fdr_alpha=FDR_ALPHA,
-        min_shared=MIN_SHARED_GENOMES,
-        network_name=cat
-    )
-    source_networks[cat] = {
-        'graph': G,
-        'edges': sig_edges,
-        'strains': cat_strains
-    }
-
-print("\n--- Overall Network ---")
-G_overall, _, edges_overall = build_cooccurrence_network(
-    arg_to_strains_global, all_strains,
-    min_occ=MIN_OCC_GLOBAL,
-    fdr_alpha=FDR_ALPHA,
-    min_shared=MIN_SHARED_GENOMES,
-    network_name="Overall"
+OUTPUT_DIR = os.path.join(
+    os.path.dirname(INPUT_FILE),
+    "ARG_resistome_ordination"
 )
 
-# =============================================================================
-# 9. Compute metrics
-# =============================================================================
-print("\n" + "="*60)
-print("COMPUTING NETWORK METRICS")
-print("="*60)
+EXPECTED_TOTAL = 585
+EXPECTED_ISOLATES = 478
+EXPECTED_MAGS = 107
 
-all_global_metrics = {}
-all_node_metrics = {}
+MIN_ARG_PREVALENCE_GLOBAL = 5
+N_PERMUTATIONS = 999
+RANDOM_SEED = 42
+DPI = 600
+ALPHA = 0.05
 
-for cat, net_dict in source_networks.items():
-    G = net_dict['graph']
-    if G.number_of_nodes() > 0:
-        global_m, node_m = compute_network_metrics(G)
-        all_global_metrics[cat] = global_m
-        all_node_metrics[cat] = node_m
+ISOLATE_LABELS = {
+    "isolate genome",
+    "isolate genomes",
+    "isolate",
+}
+MAG_LABELS = {
+    "metagenome-assembled genome",
+    "metagenome assembled genome",
+    "mag",
+    "mags",
+}
 
-if G_overall.number_of_nodes() > 0:
-    global_m, node_m = compute_network_metrics(G_overall)
-    all_global_metrics['Overall'] = global_m
-    all_node_metrics['Overall'] = node_m
+# -----------------------------------------------------------------------------
 
-# =============================================================================
-# 10. Export network metrics to Excel
-# =============================================================================
-excel_file = os.path.join(folder, 'network_metrics_final.xlsx')
-print(f"\nExporting network metrics to: {excel_file}")
 
-with pd.ExcelWriter(excel_file, engine='openpyxl') as writer:
-    df_global = pd.DataFrame(all_global_metrics).T.reset_index()
-    df_global.rename(columns={'index': 'Network'}, inplace=True)
-    # Expand component_sizes column for readability (convert to string)
-    if 'component_sizes' in df_global.columns:
-        df_global['component_sizes'] = df_global['component_sizes'].apply(lambda x: str(x) if isinstance(x, list) else x)
-    df_global.to_excel(writer, sheet_name='Global_Metrics', index=False)
+def normalize_text(value):
+    if pd.isna(value):
+        return ""
+    return str(value).strip()
 
-    for name, node_m in all_node_metrics.items():
-        if not node_m:
-            continue
-        df_nodes = pd.DataFrame({
-            'Node': list(node_m['degree'].keys()),
-            'Degree': list(node_m['degree'].values()),
-            'Weighted_Degree': list(node_m['weighted_degree'].values()),
-            'Degree_Centrality': list(node_m['degree_centrality'].values()),
-            'Betweenness': list(node_m['betweenness'].values()),
-            'Closeness': list(node_m['closeness'].values()),
-            'Eigenvector': list(node_m['eigenvector'].values()),
-            'Clustering': list(node_m['clustering'].values()),
-            'Community': [node_m['community'].get(n, -1) for n in node_m['degree'].keys()],
-            'Prevalence': [node_m['prevalence'].get(n, 0) for n in node_m['degree'].keys()]
-        })
-        df_nodes = df_nodes.sort_values('Degree', ascending=False)
-        # Add rank by weighted degree
-        df_nodes['WeightedDegree_Rank'] = df_nodes['Weighted_Degree'].rank(ascending=False, method='min').astype(int)
-        sheet_name = name[:31]
-        df_nodes.to_excel(writer, sheet_name=f'NodeMetrics_{sheet_name}', index=False)
 
-    all_edge_dicts = {}
-    for cat, net_dict in source_networks.items():
-        if net_dict['edges']:
-            all_edge_dicts[f'{cat}_edges'] = net_dict['edges']
-    if edges_overall:
-        all_edge_dicts['Overall_edges'] = edges_overall
+def normalize_genome_type(value):
+    return re.sub(r"\s+", " ", normalize_text(value)).casefold()
 
-    for name, edges in all_edge_dicts.items():
-        if edges:
-            df_edges = pd.DataFrame(edges)
-            for col in ['OR_raw', 'OR_haldane', 'log2_OR', 'CI_lower', 'CI_upper', 'p_value', 'p_adj']:
-                if col in df_edges.columns:
-                    df_edges[col] = df_edges[col].round(4)
-            sheet_name = name[:31]
-            df_edges.to_excel(writer, sheet_name=sheet_name, index=False)
 
-print(f"  Done.")
+def parse_arg_list(value):
+    """Parse ARG_list without changing ARG case or merging case variants."""
+    if pd.isna(value):
+        return set()
 
-# =============================================================================
-# 11. PCoA with Jaccard (fallback if skbio missing)
-# =============================================================================
-print("\n" + "="*60)
-print("PCoA WITH JACCARD DISTANCE")
-print("="*60)
+    s = str(value).strip()
+    if not s or s.casefold() in {"nan", "none", "null", "[]"}:
+        return set()
 
-strains_sorted = sorted(all_strains)
-args_retained = sorted(args_global)
-arg_to_idx = {arg: i for i, arg in enumerate(args_retained)}
-X_mat = np.zeros((len(strains_sorted), len(args_retained)), dtype=int)
-for i, strain in enumerate(strains_sorted):
-    for arg in arg_occurrences.get(strain, set()):
-        if arg in arg_to_idx:
-            X_mat[i, arg_to_idx[arg]] = 1
+    # Remove only outer list-like brackets and quote characters.
+    s = s.strip().strip("[]{}()")
+    s = s.replace('"', "").replace("'", "")
 
-print(f"Matrix shape: {X_mat.shape}")
+    parts = re.split(r"[;,\|\n\r\t]+", s)
+    return set(x.strip() for x in parts if x.strip())
 
-dist_matrix = pdist(X_mat, metric='jaccard')
-dist_matrix = squareform(dist_matrix)
-print(f"Distance matrix shape: {dist_matrix.shape}")
 
-# Initialise variables
-coords = None
-explained = None
+def bh_fdr(pvalues):
+    p = np.asarray(pvalues, dtype=float)
+    out = np.full(p.shape, np.nan, dtype=float)
+    valid = np.isfinite(p)
+    if not valid.any():
+        return out
 
-if SKBIO_AVAILABLE:
-    dm = DistanceMatrix(dist_matrix, ids=strains_sorted)
-    pcoa_result = pcoa(dm)
-    coords = pcoa_result.samples[['PC1', 'PC2']].values
-    explained = pcoa_result.proportion_explained
-    print(f"Explained: PC1 = {explained[0]:.3f}, PC2 = {explained[1]:.3f}")
+    pv = p[valid]
+    order = np.argsort(pv)
+    ranked = pv[order]
+    n = len(ranked)
 
-    # PERMANOVA and PERMDISP
-    groups = [strain_to_cat[s] for s in strains_sorted]
-    perm_result = permanova(dm, grouping=groups, permutations=999)
-    disp_result = permdisp(dm, grouping=groups, permutations=999)
-    print(f"PERMANOVA: pseudo-F = {perm_result['test_statistic']:.4f}, p = {perm_result['p_value']:.4f}")
-    print(f"PERMDISP: F = {disp_result['test_statistic']:.4f}, p = {disp_result['p_value']:.4f}")
+    adjusted = np.empty(n, dtype=float)
+    running = 1.0
+    for i in range(n - 1, -1, -1):
+        running = min(running, ranked[i] * n / float(i + 1))
+        adjusted[i] = running
 
-    # Save PERMANOVA/PERMDISP results (R² note)
-    perm_df = pd.DataFrame({
-        'Test': ['PERMANOVA', 'PERMDISP'],
-        'Statistic': [perm_result['test_statistic'], disp_result['test_statistic']],
-        'p_value': [perm_result['p_value'], disp_result['p_value']],
-        'R2': [np.nan, np.nan]
+    restored = np.empty(n, dtype=float)
+    restored[order] = np.clip(adjusted, 0, 1)
+    out[valid] = restored
+    return out
+
+
+def safe_filename(text):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(text)).strip("_")
+
+
+def save_figure(fig, prefix):
+    for ext in ("png", "pdf", "svg"):
+        path = prefix + "." + ext
+        if ext == "png":
+            fig.savefig(path, dpi=DPI, bbox_inches="tight")
+        else:
+            fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+
+
+def make_binary_matrix(arg_sets, retained_args):
+    if not retained_args:
+        raise ValueError("No ARGs passed the prevalence threshold.")
+    arr = np.zeros((len(arg_sets), len(retained_args)), dtype=np.uint8)
+    col_index = {a: i for i, a in enumerate(retained_args)}
+    for row_i, aset in enumerate(arg_sets):
+        for arg in aset:
+            j = col_index.get(arg)
+            if j is not None:
+                arr[row_i, j] = 1
+    return arr
+
+
+def jaccard_distance_matrix(binary):
+    """Jaccard distance; two all-zero profiles are assigned distance zero."""
+    binary = np.asarray(binary, dtype=np.uint8)
+    if binary.ndim != 2:
+        raise ValueError("Binary ARG matrix must be two-dimensional.")
+    if binary.shape[0] < 2:
+        raise ValueError("At least two genomes are required.")
+
+    # scipy's Jaccard metric handles binary vectors. Replace any undefined
+    # values defensively (notably for all-zero versus all-zero comparisons).
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        condensed = pdist(binary, metric="jaccard")
+    condensed = np.nan_to_num(condensed, nan=0.0, posinf=1.0, neginf=0.0)
+    D = squareform(condensed)
+    np.fill_diagonal(D, 0.0)
+    return D
+
+
+def gower_matrix(D):
+    D = np.asarray(D, dtype=float)
+    n = D.shape[0]
+    J = np.eye(n) - np.ones((n, n), dtype=float) / float(n)
+    return -0.5 * J.dot(D ** 2).dot(J)
+
+
+def pcoa(D):
+    """Classical PCoA; retain positive axes and report positive-eigenvalue %."""
+    B = gower_matrix(D)
+    vals, vecs = eigh(B)
+    order = np.argsort(vals)[::-1]
+    vals = vals[order]
+    vecs = vecs[:, order]
+
+    tol = max(1e-12, np.max(np.abs(vals)) * 1e-10)
+    positive = vals > tol
+    pos_vals = vals[positive]
+    pos_vecs = vecs[:, positive]
+
+    if len(pos_vals) == 0:
+        raise ValueError("PCoA produced no positive eigenvalues.")
+
+    coords = pos_vecs * np.sqrt(pos_vals)[None, :]
+    explained = 100.0 * pos_vals / pos_vals.sum()
+
+    eigen_df = pd.DataFrame({
+        "Axis": ["PCoA{}".format(i + 1) for i in range(len(pos_vals))],
+        "Eigenvalue": pos_vals,
+        "Explained_percent_positive_eigenvalues": explained,
+        "Cumulative_percent": np.cumsum(explained),
     })
-    perm_file = os.path.join(folder, 'permutation_tests.xlsx')
-    perm_df.to_excel(perm_file, index=False)
-    print(f"Permutation test results saved to {perm_file}")
-    print("  (Note: R² for PERMANOVA is not directly available from scikit-bio.)")
-else:
-    # Fallback: classical PCoA
-    print("scikit-bio not available. Using fallback PCoA.")
-    n = dist_matrix.shape[0]
-    J = np.eye(n) - np.ones((n, n)) / n
-    B = -0.5 * J @ dist_matrix**2 @ J
-    eigvals, eigvecs = np.linalg.eigh(B)
-    # Sort descending
-    idx = np.argsort(eigvals)[::-1]
-    eigvals = eigvals[idx]
-    eigvecs = eigvecs[:, idx]
-    # Keep only positive eigenvalues
-    pos = eigvals > 0
-    eigvals = eigvals[pos]
-    eigvecs = eigvecs[:, pos]
-    if len(eigvals) < 2:
-        print("  Warning: fewer than 2 positive eigenvalues. Using PC1 only.")
-        coords = np.zeros((n, 2))
-        if len(eigvals) > 0:
-            coords[:, 0] = eigvecs[:, 0] * np.sqrt(eigvals[0])
-        explained = np.array([eigvals[0] / eigvals.sum(), 0]) if len(eigvals) > 0 else np.array([1, 0])
-    else:
-        coords = eigvecs[:, :2] * np.sqrt(eigvals[:2])
-        explained = eigvals[:2] / eigvals.sum()
-    print(f"Explained: PC1 = {explained[0]:.3f}, PC2 = {explained[1]:.3f}")
+    diagnostics = {
+        "negative_eigenvalue_count": int(np.sum(vals < -tol)),
+        "most_negative_eigenvalue": float(np.min(vals)),
+        "positive_eigenvalue_sum": float(pos_vals.sum()),
+        "all_eigenvalue_sum": float(vals.sum()),
+    }
+    return coords, eigen_df, diagnostics
 
-# =============================================================================
-# 12. Axis correlations (only if coords is defined)
-# =============================================================================
-if coords is not None:
-    axis_corrs = []
-    for i, arg in enumerate(args_retained):
-        corr1 = np.corrcoef(X_mat[:, i], coords[:, 0])[0, 1] if len(coords) > 0 else np.nan
-        corr2 = np.corrcoef(X_mat[:, i], coords[:, 1])[0, 1] if coords.shape[1] > 1 else np.nan
-        axis_corrs.append((arg, corr1, corr2))
-    df_axis = pd.DataFrame(axis_corrs, columns=['ARG', 'PC1_corr', 'PC2_corr'])
-    df_axis = df_axis.sort_values('PC1_corr', ascending=False)
-    axis_file = os.path.join(folder, 'pcoa_axis_correlations.xlsx')
-    df_axis.to_excel(axis_file, index=False)
-    print(f"Axis correlations saved to {axis_file}")
-else:
-    print("PCoA failed; axis correlations not computed.")
 
-# =============================================================================
-# 13. Additional summaries (degree distribution, edge-weight distribution, top hubs)
-# =============================================================================
-if G_overall.number_of_nodes() > 0:
-    degrees = [d for n, d in G_overall.degree()]
-    plt.figure(figsize=(6,4))
-    plt.hist(degrees, bins=20, edgecolor='black')
-    plt.xlabel('Degree')
-    plt.ylabel('Frequency')
-    plt.title('Degree distribution (Overall network)')
-    plt.tight_layout()
-    plt.savefig(os.path.join(folder, 'degree_distribution.svg'), format='svg')
-    plt.savefig(os.path.join(folder, 'degree_distribution.png'), dpi=300)
-    plt.close()
+def permanova(D, groups, n_permutations=999, seed=42):
+    """
+    One-factor distance-based PERMANOVA using Gower-centred sums of squares.
+    Permutes labels while preserving group sizes.
+    """
+    D = np.asarray(D, dtype=float)
+    groups = np.asarray(groups, dtype=object)
 
-    assoc_weights = [G_overall[u][v]['association'] for u, v in G_overall.edges()]
-    plt.figure(figsize=(6,4))
-    plt.hist(assoc_weights, bins=20, edgecolor='black')
-    plt.xlabel('Association weight (log2 OR)')
-    plt.ylabel('Frequency')
-    plt.title('Edge-weight distribution (Overall network)')
-    plt.tight_layout()
-    plt.savefig(os.path.join(folder, 'edge_weight_distribution.svg'), format='svg')
-    plt.savefig(os.path.join(folder, 'edge_weight_distribution.png'), dpi=300)
-    plt.close()
+    valid = pd.notna(groups)
+    D = D[np.ix_(valid, valid)]
+    groups = groups[valid]
 
-    node_metrics_overall = all_node_metrics.get('Overall', {})
-    if node_metrics_overall:
-        df_hubs = pd.DataFrame({
-            'Node': list(node_metrics_overall['degree'].keys()),
-            'Degree': list(node_metrics_overall['degree'].values()),
-            'Weighted_Degree': list(node_metrics_overall['weighted_degree'].values()),
-            'Betweenness': list(node_metrics_overall['betweenness'].values())
-        })
-        df_hubs['WeightedDegree_Rank'] = df_hubs['Weighted_Degree'].rank(ascending=False, method='min').astype(int)
-        top_degree = df_hubs.nlargest(20, 'Degree')
-        top_weighted = df_hubs.nlargest(20, 'Weighted_Degree')
-        top_betweenness = df_hubs.nlargest(20, 'Betweenness')
-        with pd.ExcelWriter(os.path.join(folder, 'top_hubs.xlsx')) as writer:
-            top_degree.to_excel(writer, sheet_name='Top20_Degree', index=False)
-            top_weighted.to_excel(writer, sheet_name='Top20_WeightedDegree', index=False)
-            top_betweenness.to_excel(writer, sheet_name='Top20_Betweenness', index=False)
-        print("Top hub ARGs exported to top_hubs.xlsx")
+    levels, codes = np.unique(groups.astype(str), return_inverse=True)
+    n = len(codes)
+    k = len(levels)
+    if k < 2 or n <= k:
+        raise ValueError("PERMANOVA requires >=2 groups and residual df > 0.")
 
-# =============================================================================
-# 14. PCoA plot with 95% confidence ellipses (if coords exists)
-# =============================================================================
-if coords is not None and explained is not None:
-    from matplotlib.patches import Ellipse
-    from scipy.stats import chi2
+    B = gower_matrix(D)
+    total_ss = float(np.trace(B))
 
-    def confidence_ellipse(x, y, ax, n_std=2.4477, edgecolor='red', **kwargs):
-        """n_std = sqrt(chi2.ppf(0.95, 2)) ≈ 2.4477 for 95% bivariate normal ellipse"""
-        if len(x) < 3:
-            return
-        cov = np.cov(x, y)
-        mean_x, mean_y = np.mean(x), np.mean(y)
-        eigvals, eigvecs = np.linalg.eigh(cov)
-        idx = np.argsort(eigvals)[::-1]
-        eigvals = eigvals[idx]
-        eigvecs = eigvecs[:, idx]
-        angle = np.degrees(np.arctan2(eigvecs[1, 0], eigvecs[0, 0]))
-        width, height = 2 * n_std * np.sqrt(eigvals)
-        ellipse = Ellipse(xy=(mean_x, mean_y), width=width, height=height, angle=angle,
-                          facecolor='none', edgecolor=edgecolor, linewidth=2, **kwargs)
-        ax.add_patch(ellipse)
+    def get_f(labels):
+        # H = X(X'X)^-1X'; trace(HB) = sum_g n_g * centroid_g' B centroid_g
+        ss_between = 0.0
+        unique_codes = np.unique(labels)
+        for g in unique_codes:
+            idx = np.where(labels == g)[0]
+            ng = len(idx)
+            if ng:
+                # SS for this group = (1 / n_g) * 1' B_g 1
+                ss_between += float(np.sum(B[np.ix_(idx, idx)])) / float(ng)
+        # The expression above equals sum_g 1/ng * 1_g' B 1_g.
+        ss_within = total_ss - ss_between
+        df_between = k - 1
+        df_within = n - k
+        msb = ss_between / df_between
+        msw = ss_within / df_within
+        F = np.inf if msw <= 0 else msb / msw
+        return F, ss_between, ss_within
 
-    display_names = {
-        'Animal': 'Animal‑associated',
-        'Food': 'Food‑associated',
-        'Ground water': 'Groundwater',
-        'Infectious': 'Human infectious',
-        'Microbiome': 'Livestock microbiome',
-        'Mushroom': 'Mushroom‑associated',
-        'Oil': 'Oil‑contaminated sites',
-        'Plant': 'Plant‑associated',
-        'Soil and rhizosphere': 'Soil & Rhizosphere',
-        'Water': 'Water'
+    observed_f, ssb, ssw = get_f(codes)
+    rng = np.random.RandomState(seed)
+    perm_f = np.empty(n_permutations, dtype=float)
+
+    for i in range(n_permutations):
+        perm_f[i] = get_f(rng.permutation(codes))[0]
+
+    p_value = (1.0 + np.sum(perm_f >= observed_f)) / (n_permutations + 1.0)
+    r2 = np.nan if total_ss == 0 else ssb / total_ss
+
+    group_sizes = {
+        str(levels[g]): int(np.sum(codes == g))
+        for g in range(k)
+    }
+    return {
+        "N": n,
+        "Groups": k,
+        "Pseudo_F": float(observed_f),
+        "R2": float(r2),
+        "SS_total": total_ss,
+        "SS_between": float(ssb),
+        "SS_within": float(ssw),
+        "df_between": k - 1,
+        "df_within": n - k,
+        "P_value": float(p_value),
+        "Permutations": int(n_permutations),
+        "Group_sizes": group_sizes,
     }
 
-    strain_categories_display = [display_names.get(strain_to_cat[s], strain_to_cat[s]) for s in strains_sorted]
-    unique_cats = sorted(set(strain_categories_display))
-    colors = plt.cm.tab20(np.linspace(0, 1, len(unique_cats)))
-    cat_to_color = {cat: colors[i] for i, cat in enumerate(unique_cats)}
+
+def lingoes_corrected_pcoa(D):
+    """
+    Lingoes correction: d'ij = sqrt(dij^2 + 2c), i != j,
+    where c = max(0, -minimum eigenvalue of the original Gower matrix).
+    This produces a Euclidean representation for dispersion calculations.
+    """
+    D = np.asarray(D, dtype=float)
+    B0 = gower_matrix(D)
+    eig_min = float(np.min(np.linalg.eigvalsh(B0)))
+    c = max(0.0, -eig_min)
+
+    D2 = D ** 2
+    corrected_sq = D2.copy()
+    n = D.shape[0]
+    offdiag = ~np.eye(n, dtype=bool)
+    corrected_sq[offdiag] = corrected_sq[offdiag] + 2.0 * c
+    corrected = np.sqrt(np.maximum(corrected_sq, 0.0))
+    np.fill_diagonal(corrected, 0.0)
+
+    coords, _, diag = pcoa(corrected)
+    return coords, c, diag
+
+
+def permdisp_centroid(D, groups, n_permutations=999, seed=42):
+    """
+    Centroid-based PERMDISP permutation test.
+
+    Uses Lingoes-corrected PCoA coordinates, Euclidean distances to group
+    centroids, and the small-sample adjustment sqrt(n_g/(n_g-1)).
+    This is a centroid-based implementation; it is not the spatial-median
+    variant of vegan::betadisper.
+    """
+    D = np.asarray(D, dtype=float)
+    groups = np.asarray(groups, dtype=object)
+    valid = pd.notna(groups)
+    D = D[np.ix_(valid, valid)]
+    groups = groups[valid].astype(str)
+
+    levels, codes = np.unique(groups, return_inverse=True)
+    n = len(codes)
+    k = len(levels)
+    if k < 2 or n <= k:
+        raise ValueError("PERMDISP requires >=2 groups and residual df > 0.")
+    if np.any(np.bincount(codes) < 2):
+        raise ValueError("PERMDISP requires at least two observations per group.")
+
+    coords, lingoes_c, _ = lingoes_corrected_pcoa(D)
+
+    def distances_to_centroids(labels):
+        distances = np.zeros(len(labels), dtype=float)
+        for g in np.unique(labels):
+            idx = np.where(labels == g)[0]
+            center = np.mean(coords[idx, :], axis=0)
+            d = np.sqrt(np.sum((coords[idx, :] - center) ** 2, axis=1))
+            if len(idx) > 1:
+                d *= np.sqrt(len(idx) / float(len(idx) - 1))
+            distances[idx] = d
+        return distances
+
+    def anova_f(distances, labels):
+        grand = np.mean(distances)
+        ssb = 0.0
+        ssw = 0.0
+        for g in np.unique(labels):
+            idx = np.where(labels == g)[0]
+            vals = distances[idx]
+            ssb += len(idx) * (np.mean(vals) - grand) ** 2
+            ssw += np.sum((vals - np.mean(vals)) ** 2)
+        dfb = k - 1
+        dfw = n - k
+        msb = ssb / dfb
+        msw = ssw / dfw
+        return np.inf if msw <= 0 else msb / msw
+
+    observed_dist = distances_to_centroids(codes)
+    observed_f = anova_f(observed_dist, codes)
+
+    rng = np.random.RandomState(seed)
+    perm_f = np.empty(n_permutations, dtype=float)
+    for i in range(n_permutations):
+        perm_labels = rng.permutation(codes)
+        perm_dist = distances_to_centroids(perm_labels)
+        perm_f[i] = anova_f(perm_dist, perm_labels)
+
+    p_value = (1.0 + np.sum(perm_f >= observed_f)) / (n_permutations + 1.0)
+
+    group_rows = []
+    for g, label in enumerate(levels):
+        idx = np.where(codes == g)[0]
+        group_rows.append({
+            "Group": str(label),
+            "N": int(len(idx)),
+            "Mean_distance_to_centroid": float(np.mean(observed_dist[idx])),
+            "SD_distance_to_centroid": float(np.std(observed_dist[idx], ddof=1)),
+        })
+
+    return {
+        "N": n,
+        "Groups": k,
+        "F": float(observed_f),
+        "P_value": float(p_value),
+        "Permutations": int(n_permutations),
+        "Lingoes_constant": float(lingoes_c),
+        "Group_dispersion": pd.DataFrame(group_rows),
+    }
+
+
+def pairwise_mean_jaccard(D, groups):
+    groups = np.asarray(groups, dtype=object)
+    valid = pd.notna(groups)
+    D = D[np.ix_(valid, valid)]
+    groups = groups[valid].astype(str)
+    levels = sorted(pd.unique(groups))
+    rows = []
+    for a, b in combinations(levels, 2):
+        ia = np.where(groups == a)[0]
+        ib = np.where(groups == b)[0]
+        block = D[np.ix_(ia, ib)]
+        rows.append({
+            "Group_A": a,
+            "Group_B": b,
+            "N_A": len(ia),
+            "N_B": len(ib),
+            "Mean_Jaccard_distance": float(np.mean(block)),
+            "Median_Jaccard_distance": float(np.median(block)),
+        })
+    return pd.DataFrame(rows)
+
+
+def source_composition(binary, metadata, args):
+    temp = pd.DataFrame(binary, columns=args)
+    temp.insert(0, "Source", metadata["Source"].values)
+    temp = temp[temp["Source"].notna() & (temp["Source"].astype(str).str.strip() != "")]
+    means = temp.groupby("Source")[args].mean() * 100.0
+    counts = temp.groupby("Source").size().rename("N").to_frame()
+    return means, counts
+
+
+def plot_pcoa(coords, eigen_df, metadata, prefix, title, group_col):
+    """Plot first two axes; no dependence on a fragile column-name lookup."""
+    if coords.shape[1] < 2:
+        raise ValueError("At least two positive PCoA axes are required for plotting.")
+
+    plot_df = metadata.copy().reset_index(drop=True)
+    plot_df["PCoA1"] = coords[:, 0]
+    plot_df["PCoA2"] = coords[:, 1]
+    plot_df[group_col] = plot_df[group_col].fillna("Unknown").astype(str)
+
+    pc1 = float(eigen_df.loc[0, "Explained_percent_positive_eigenvalues"])
+    pc2 = float(eigen_df.loc[1, "Explained_percent_positive_eigenvalues"])
 
     fig, ax = plt.subplots(figsize=(10, 8))
+    groups = sorted(plot_df[group_col].unique())
+    for group in groups:
+        sub = plot_df[plot_df[group_col] == group]
+        ax.scatter(
+            sub["PCoA1"], sub["PCoA2"],
+            s=35, alpha=0.72, label="{} (n={})".format(group, len(sub))
+        )
 
-    for cat in unique_cats:
-        mask = [c == cat for c in strain_categories_display]
-        xs, ys = coords[mask, 0], coords[mask, 1]
-        ax.scatter(xs, ys, label=cat, color=cat_to_color[cat], alpha=0.6, s=35)
-        if len(xs) > 2:
-            confidence_ellipse(xs, ys, ax, n_std=np.sqrt(chi2.ppf(0.95, 2)),
-                               edgecolor=cat_to_color[cat], alpha=0.5)
+    ax.axhline(0, linewidth=0.7, alpha=0.5)
+    ax.axvline(0, linewidth=0.7, alpha=0.5)
+    ax.set_xlabel("PCoA1 ({:.2f}% of positive eigenvalue sum)".format(pc1))
+    ax.set_ylabel("PCoA2 ({:.2f}% of positive eigenvalue sum)".format(pc2))
+    ax.set_title(title)
+    ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1), frameon=False, fontsize=8)
+    fig.tight_layout()
+    save_figure(fig, prefix)
 
-    ax.set_xlabel(f'PCo1 ({explained[0]*100:.1f}%)', fontsize=12)
-    ax.set_ylabel(f'PCo2 ({explained[1]*100:.1f}%)', fontsize=12)
-    ax.set_title('PCoA of ARG presence-absence (Jaccard distance)', fontsize=14, weight='bold')
-    ax.legend(loc='center left', bbox_to_anchor=(1, 0.5), fontsize=9)
-    ax.grid(True, alpha=0.3)
-    plt.tight_layout()
 
-    for ext in ['svg', 'png']:
-        outfile = os.path.join(folder, f'pcoa_arg_profiles.{ext}')
-        plt.savefig(outfile, format=ext, dpi=300, bbox_inches='tight')
-        print(f"Saved: {outfile}")
-    plt.close()
-else:
-    print("PCoA plot skipped because coordinates not available.")
+def plot_source_heatmap(composition, prefix, title):
+    if composition.empty:
+        return
+    fig_w = max(12, min(24, 0.28 * composition.shape[1] + 5))
+    fig_h = max(5, 0.55 * composition.shape[0] + 3)
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h))
+    im = ax.imshow(composition.values, aspect="auto", interpolation="nearest")
+    ax.set_yticks(np.arange(len(composition.index)))
+    ax.set_yticklabels(composition.index)
+    ax.set_xticks(np.arange(len(composition.columns)))
+    ax.set_xticklabels(composition.columns, rotation=90, fontsize=7)
+    ax.set_title(title)
+    ax.set_xlabel("ARG")
+    ax.set_ylabel("Source")
+    cbar = fig.colorbar(im, ax=ax)
+    cbar.set_label("Genomes carrying ARG (%)")
+    fig.tight_layout()
+    save_figure(fig, prefix)
 
-print("\n" + "="*60)
-print("ANALYSIS COMPLETE")
-print("="*60)
-print(f"\nAll output files saved to: {folder}")
-print("  - network_metrics_final.xlsx")
-print("  - pcoa_axis_correlations.xlsx (if PCoA succeeded)")
-print("  - permutation_tests.xlsx (if skbio available)")
-print("  - top_hubs.xlsx")
-print("  - degree_distribution.svg/png")
-print("  - edge_weight_distribution.svg/png")
-print("  - pcoa_arg_profiles.svg/png (if PCoA succeeded)")
+
+def run_stratum(data, binary, retained_args, label, seed_offset=0):
+    """Run all analyses within one genome-type stratum."""
+    outdir = os.path.join(OUTPUT_DIR, label)
+    os.makedirs(outdir, exist_ok=True)
+
+    data = data.copy().reset_index(drop=True)
+    binary = np.asarray(binary, dtype=np.uint8)
+
+    if len(data) != binary.shape[0]:
+        raise ValueError("Metadata and binary matrix row counts do not match.")
+
+    print("\n" + "=" * 78)
+    print("{} ANALYSIS".format(label.upper()))
+    print("=" * 78)
+    print("Genomes:", len(data))
+    print("ARG features:", len(retained_args))
+    print("\nSource counts:")
+    print(data["Source"].fillna("Missing").value_counts().to_string())
+
+    # Attach richness calculated from the common retained feature set.
+    data["ARG_richness_retained"] = binary.sum(axis=1).astype(int)
+
+    # Export binary matrix with explicit metadata.
+    matrix_df = pd.DataFrame(binary, columns=retained_args)
+    matrix_out = pd.concat(
+        [data[["Genome_ID", "Bacteria", "Accession number", "Genome type",
+               "Source", "Assembly level", "Year of isolation", "Size (Mb)"]].reset_index(drop=True),
+         matrix_df],
+        axis=1
+    )
+    matrix_out.to_excel(os.path.join(outdir, "01_binary_ARG_matrix.xlsx"), index=False)
+
+    # Prevalence within this stratum.
+    prev = pd.DataFrame({
+        "ARG": retained_args,
+        "Genome_count": binary.sum(axis=0).astype(int),
+    })
+    prev["Prevalence_percent"] = 100.0 * prev["Genome_count"] / float(len(data))
+    prev.sort_values(["Genome_count", "ARG"], ascending=[False, True]).to_excel(
+        os.path.join(outdir, "02_ARG_prevalence_within_stratum.xlsx"), index=False
+    )
+
+    # Jaccard and PCoA.
+    print("Calculating Jaccard distance matrix...")
+    D = jaccard_distance_matrix(binary)
+    distance_df = pd.DataFrame(D, index=data["Genome_ID"], columns=data["Genome_ID"])
+    distance_df.to_excel(os.path.join(outdir, "03_Jaccard_distance_matrix.xlsx"))
+
+    print("Running PCoA...")
+    coords, eigen_df, pcoa_diag = pcoa(D)
+    coord_df = data.copy()
+    for j in range(coords.shape[1]):
+        coord_df["PCoA{}".format(j + 1)] = coords[:, j]
+    coord_df.to_excel(os.path.join(outdir, "04_PCoA_coordinates.xlsx"), index=False)
+    eigen_df.to_excel(os.path.join(outdir, "05_PCoA_eigenvalues.xlsx"), index=False)
+
+    pd.DataFrame([{
+        "N_genomes": len(data),
+        "N_ARG_features": len(retained_args),
+        "Negative_eigenvalue_count": pcoa_diag["negative_eigenvalue_count"],
+        "Most_negative_eigenvalue": pcoa_diag["most_negative_eigenvalue"],
+        "Positive_eigenvalue_sum": pcoa_diag["positive_eigenvalue_sum"],
+        "Interpretation": "Axis percentages use the sum of positive eigenvalues."
+    }]).to_excel(os.path.join(outdir, "06_PCoA_diagnostics.xlsx"), index=False)
+
+    # PCoA figure coloured by source.
+    plot_pcoa(
+        coords, eigen_df, data,
+        os.path.join(outdir, "Fig1_PCoA_by_source"),
+        "{}: PCoA of ARG profiles (Jaccard)".format(label),
+        "Source"
+    )
+
+    # Source-level tests: exclude missing source and groups with n < 2.
+    source = data["Source"].astype(object)
+    source_counts = source.value_counts(dropna=True)
+    eligible_sources = source_counts[source_counts >= 2].index.tolist()
+    keep = source.notna() & source.isin(eligible_sources)
+    source_data = data.loc[keep].reset_index(drop=True)
+    source_binary = binary[np.asarray(keep)]
+    source_D = D[np.ix_(np.asarray(keep), np.asarray(keep))]
+    source_labels = source_data["Source"].astype(str).values
+
+    source_count_df = source_data["Source"].value_counts().rename_axis("Source").reset_index(name="N")
+    source_count_df.to_excel(os.path.join(outdir, "07_source_group_counts_tested.xlsx"), index=False)
+
+    if source_data["Source"].nunique() >= 2 and len(source_data) > source_data["Source"].nunique():
+        print("Running source PERMANOVA ({} permutations)...".format(N_PERMUTATIONS))
+        perma = permanova(
+            source_D, source_labels, N_PERMUTATIONS, RANDOM_SEED + seed_offset
+        )
+        pd.DataFrame([{k: v for k, v in perma.items() if k != "Group_sizes"}]).to_excel(
+            os.path.join(outdir, "08_PERMANOVA_source.xlsx"), index=False
+        )
+        pd.DataFrame([{"Source": k, "N": v} for k, v in perma["Group_sizes"].items()]).to_excel(
+            os.path.join(outdir, "08b_PERMANOVA_group_sizes.xlsx"), index=False
+        )
+
+        print("Running centroid-based PERMDISP ({} permutations)...".format(N_PERMUTATIONS))
+        disp = permdisp_centroid(
+            source_D, source_labels, N_PERMUTATIONS, RANDOM_SEED + seed_offset
+        )
+        disp_summary = {k: v for k, v in disp.items() if k != "Group_dispersion"}
+        pd.DataFrame([disp_summary]).to_excel(
+            os.path.join(outdir, "09_PERMDISP_source.xlsx"), index=False
+        )
+        disp["Group_dispersion"].to_excel(
+            os.path.join(outdir, "09b_PERMDISP_group_dispersion.xlsx"), index=False
+        )
+
+        pairwise_mean_jaccard(source_D, source_labels).to_excel(
+            os.path.join(outdir, "10_pairwise_mean_Jaccard_by_source.xlsx"), index=False
+        )
+    else:
+        pd.DataFrame([{
+            "Status": "Not run: fewer than two eligible source groups or insufficient residual degrees of freedom."
+        }]).to_excel(os.path.join(outdir, "08_PERMANOVA_source.xlsx"), index=False)
+        pd.DataFrame([{
+            "Status": "Not run: fewer than two eligible source groups or insufficient residual degrees of freedom."
+        }]).to_excel(os.path.join(outdir, "09_PERMDISP_source.xlsx"), index=False)
+
+    # Source-level ARG prevalence (descriptive).
+    comp, comp_n = source_composition(binary, data, retained_args)
+    comp.to_excel(os.path.join(outdir, "11_source_ARG_composition_percent.xlsx"))
+    comp_n.to_excel(os.path.join(outdir, "11b_source_sample_sizes.xlsx"))
+    plot_source_heatmap(
+        comp, os.path.join(outdir, "Fig2_source_ARG_prevalence_heatmap"),
+        "{}: source-level ARG prevalence".format(label)
+    )
+
+    # Correlation of PCoA axes with richness and genome size.
+    corr_rows = []
+    n_axes = min(10, coords.shape[1])
+    genome_size = pd.to_numeric(data["Size (Mb)"], errors="coerce")
+    for j in range(n_axes):
+        axis = coords[:, j]
+        for var_name, values in [
+            ("ARG_richness_retained", data["ARG_richness_retained"].astype(float).values),
+            ("Genome_size_Mb", genome_size.values.astype(float)),
+        ]:
+            valid = np.isfinite(axis) & np.isfinite(values)
+            if valid.sum() >= 3 and np.unique(values[valid]).size > 1:
+                rho, pval = spearmanr(axis[valid], values[valid])
+            else:
+                rho, pval = np.nan, np.nan
+            corr_rows.append({
+                "Axis": "PCoA{}".format(j + 1),
+                "Variable": var_name,
+                "N": int(valid.sum()),
+                "Spearman_rho": rho,
+                "P_value": pval,
+            })
+    corr_df = pd.DataFrame(corr_rows)
+    corr_df["FDR_BH"] = bh_fdr(corr_df["P_value"].values)
+    corr_df["Significant_FDR_0.05"] = corr_df["FDR_BH"] < ALPHA
+    corr_df.to_excel(os.path.join(outdir, "12_PCoA_axis_correlations.xlsx"), index=False)
+
+    return {
+        "label": label,
+        "n": len(data),
+        "n_args": len(retained_args),
+        "outdir": outdir,
+        "pcoa_eigenvalues": eigen_df,
+    }
+
+
+def main():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    print("=" * 78)
+    print("2.3.6. RESISTOME ORDINATION AND COMPOSITIONAL ANALYSIS")
+    print("=" * 78)
+    print("Input:", INPUT_FILE)
+
+    if not os.path.isfile(INPUT_FILE):
+        raise FileNotFoundError("Input workbook not found: " + INPUT_FILE)
+
+    df = pd.read_excel(INPUT_FILE, sheet_name=SHEET_NAME)
+    print("\nRows loaded:", len(df))
+
+    required = [
+        "Bacteria", "Accession number", "Genome type", "Source",
+        "ARG_list", "Size (Mb)"
+    ]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError("Missing required columns: {}".format(", ".join(missing)))
+
+    if len(df) != EXPECTED_TOTAL:
+        print("WARNING: expected {} rows; observed {}.".format(EXPECTED_TOTAL, len(df)))
+
+    # Normalize and classify genome types.
+    df["Genome_type_normalized"] = df["Genome type"].apply(normalize_genome_type)
+    isolate_mask = df["Genome_type_normalized"].isin(ISOLATE_LABELS)
+    mag_mask = df["Genome_type_normalized"].isin(MAG_LABELS)
+    other_mask = ~(isolate_mask | mag_mask)
+
+    print("\nGenome type counts:")
+    print("  Isolate genomes:", int(isolate_mask.sum()))
+    print("  MAGs:", int(mag_mask.sum()))
+    print("  Other/unknown:", int(other_mask.sum()))
+
+    if other_mask.any():
+        unknown = sorted(df.loc[other_mask, "Genome type"].fillna("Missing").astype(str).unique())
+        raise ValueError(
+            "Unclassified genome types were found. Please resolve them explicitly: {}".format(unknown)
+        )
+
+    if int(isolate_mask.sum()) != EXPECTED_ISOLATES or int(mag_mask.sum()) != EXPECTED_MAGS:
+        print(
+            "WARNING: observed isolate/MAG counts differ from the expected "
+            "{} / {}. The script will use the observed classifications.".format(
+                EXPECTED_ISOLATES, EXPECTED_MAGS
+            )
+        )
+
+    # Stable row identifier; retain accession as a separate field.
+    accessions = df["Accession number"].fillna("").astype(str).str.strip()
+    bacteria = df["Bacteria"].fillna("Unknown").astype(str).str.strip()
+    ids = []
+    seen = {}
+    for i in range(len(df)):
+        base = accessions.iloc[i] if accessions.iloc[i] else bacteria.iloc[i]
+        seen[base] = seen.get(base, 0) + 1
+        ids.append(base if seen[base] == 1 else "{}__row{}".format(base, i + 1))
+    df["Genome_ID"] = ids
+
+    print("\nParsing ARG_list...")
+    arg_sets = df["ARG_list"].apply(parse_arg_list).tolist()
+    all_args = sorted(set().union(*arg_sets))
+    prevalence = {a: sum(a in s for s in arg_sets) for a in all_args}
+
+    prevalence_df = pd.DataFrame({
+        "ARG": list(prevalence.keys()),
+        "Genome_count": list(prevalence.values()),
+    })
+    if not prevalence_df.empty:
+        prevalence_df["Prevalence_percent_all_585"] = (
+            100.0 * prevalence_df["Genome_count"] / float(len(df))
+        )
+        prevalence_df.sort_values(
+            ["Genome_count", "ARG"], ascending=[False, True], inplace=True
+        )
+    prevalence_df.to_excel(os.path.join(OUTPUT_DIR, "00_global_ARG_prevalence.xlsx"), index=False)
+
+    retained_args = sorted([
+        a for a, n in prevalence.items()
+        if n >= MIN_ARG_PREVALENCE_GLOBAL
+    ])
+    print("Unique ARGs:", len(all_args))
+    print(
+        "Retained ARGs (>= {} of all genomes): {}".format(
+            MIN_ARG_PREVALENCE_GLOBAL, len(retained_args)
+        )
+    )
+    if not retained_args:
+        raise ValueError("No ARGs met the global prevalence threshold.")
+
+    # One common ARG feature space, defined once across the full curated set.
+    binary_all = make_binary_matrix(arg_sets, retained_args)
+
+    # Save global binary matrix and the exact feature list.
+    global_meta_cols = [
+        "Genome_ID", "Bacteria", "Accession number", "Genome type",
+        "Source", "Assembly level", "Year of isolation", "Size (Mb)"
+    ]
+    for col in global_meta_cols:
+        if col not in df.columns:
+            df[col] = np.nan
+    global_matrix = pd.concat(
+        [df[global_meta_cols].reset_index(drop=True),
+         pd.DataFrame(binary_all, columns=retained_args)],
+        axis=1
+    )
+    global_matrix.to_excel(os.path.join(OUTPUT_DIR, "00_global_binary_ARG_matrix.xlsx"), index=False)
+
+    # Primary analysis: isolates only.
+    isolate_indices = np.where(isolate_mask.values)[0]
+    isolate_df = df.iloc[isolate_indices].copy().reset_index(drop=True)
+    isolate_binary = binary_all[isolate_indices, :]
+    isolate_result = run_stratum(
+        isolate_df, isolate_binary, retained_args, "01_Isolates_primary", 0
+    )
+
+    # MAG sensitivity analysis: separate, not pooled.
+    mag_indices = np.where(mag_mask.values)[0]
+    mag_df = df.iloc[mag_indices].copy().reset_index(drop=True)
+    mag_binary = binary_all[mag_indices, :]
+    mag_result = run_stratum(
+        mag_df, mag_binary, retained_args, "02_MAGs_sensitivity", 100
+    )
+
+    # Assembly-level sensitivity within isolate genomes only.
+    if "Assembly level" in isolate_df.columns:
+        assembly = isolate_df["Assembly level"].fillna("").astype(str).str.strip()
+        counts = assembly[ assembly != "" ].value_counts()
+        eligible = counts[counts >= 2].index.tolist()
+        keep = assembly.isin(eligible).values
+        if keep.sum() >= 3 and len(set(assembly[keep])) >= 2:
+            asm_dir = os.path.join(OUTPUT_DIR, "03_Isolate_assembly_sensitivity")
+            os.makedirs(asm_dir, exist_ok=True)
+            asm_D = jaccard_distance_matrix(isolate_binary[keep, :])
+            asm_groups = assembly[keep].astype(str).values
+            asm_perma = permanova(
+                asm_D, asm_groups, N_PERMUTATIONS, RANDOM_SEED + 300
+            )
+            pd.DataFrame([{k: v for k, v in asm_perma.items() if k != "Group_sizes"}]).to_excel(
+                os.path.join(asm_dir, "PERMANOVA_assembly_level.xlsx"), index=False
+            )
+            asm_disp = permdisp_centroid(
+                asm_D, asm_groups, N_PERMUTATIONS, RANDOM_SEED + 300
+            )
+            pd.DataFrame([{k: v for k, v in asm_disp.items() if k != "Group_dispersion"}]).to_excel(
+                os.path.join(asm_dir, "PERMDISP_assembly_level.xlsx"), index=False
+            )
+            asm_disp["Group_dispersion"].to_excel(
+                os.path.join(asm_dir, "PERMDISP_group_dispersion.xlsx"), index=False
+            )
+        else:
+            with open(os.path.join(OUTPUT_DIR, "03_Isolate_assembly_sensitivity_NOT_RUN.txt"), "w", encoding="utf-8") as handle:
+                handle.write("Not run: fewer than two assembly categories had at least two isolate genomes each.\n")
+
+    # Run-level summary.
+    summary_rows = [
+        {
+            "Dataset": "All curated genomes (feature selection only)",
+            "N_genomes": len(df),
+            "N_ARG_features_used": len(retained_args),
+            "Role": "Defines common ARG feature set; no pooled source inference."
+        },
+        {
+            "Dataset": "Isolate genomes",
+            "N_genomes": len(isolate_df),
+            "N_ARG_features_used": len(retained_args),
+            "Role": "Primary source-level analysis."
+        },
+        {
+            "Dataset": "MAGs",
+            "N_genomes": len(mag_df),
+            "N_ARG_features_used": len(retained_args),
+            "Role": "Separate sensitivity analysis."
+        },
+    ]
+    pd.DataFrame(summary_rows).to_excel(
+        os.path.join(OUTPUT_DIR, "04_overall_analysis_summary.xlsx"), index=False
+    )
+
+    report_path = os.path.join(OUTPUT_DIR, "05_analysis_summary.txt")
+    with open(report_path, "w", encoding="utf-8") as handle:
+        handle.write("RESISTOME ORDINATION AND COMPOSITIONAL ANALYSIS\n")
+        handle.write("=" * 60 + "\n")
+        handle.write("Input: {}\n".format(INPUT_FILE))
+        handle.write("Total genomes: {}\n".format(len(df)))
+        handle.write("Isolate genomes: {}\n".format(len(isolate_df)))
+        handle.write("MAGs: {}\n".format(len(mag_df)))
+        handle.write("Unique ARGs: {}\n".format(len(all_args)))
+        handle.write("Globally retained ARGs (prevalence >= {}): {}\n".format(
+            MIN_ARG_PREVALENCE_GLOBAL, len(retained_args)
+        ))
+        handle.write("Permutations: {}\n".format(N_PERMUTATIONS))
+        handle.write("\nDESIGN\n")
+        handle.write(
+            "Isolates were analysed as the primary dataset. MAGs were analysed "
+            "separately as a sensitivity dataset. The two genome types were not "
+            "pooled for source-level PERMANOVA/PERMDISP.\n"
+        )
+        handle.write(
+            "\nThe ARG feature set was selected globally (>=5 of all curated genomes) "
+            "and then held constant across isolate and MAG analyses.\n"
+        )
+        handle.write(
+            "\nPERMANOVA tests association between source labels and multivariate "
+            "ARG composition. It is not a causal or taxonomy-adjusted source effect.\n"
+        )
+        handle.write(
+            "\nPERMDISP is centroid-based, uses Lingoes-corrected PCoA coordinates, "
+            "and applies a small-sample distance adjustment. It is not the "
+            "spatial-median version of vegan::betadisper.\n"
+        )
+        handle.write(
+            "\nPCoA axis percentages are proportions of the sum of positive "
+            "eigenvalues; Jaccard dissimilarities can be non-Euclidean.\n"
+        )
+
+    print("\n" + "=" * 78)
+    print("ANALYSIS COMPLETE")
+    print("=" * 78)
+    print("Output directory:", OUTPUT_DIR)
+    print("Primary isolate results:", isolate_result["outdir"])
+    print("MAG sensitivity results:", mag_result["outdir"])
+    print("Summary:", report_path)
+    print("\nAll figures are exported as PNG, PDF, and SVG.")
+
+
+if __name__ == "__main__":
+    main()
